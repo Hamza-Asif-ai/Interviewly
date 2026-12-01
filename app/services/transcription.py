@@ -1,4 +1,4 @@
-"""Speech-to-text: local faster-whisper with fallback to the hosted Whisper API."""
+"""Speech-to-text: Groq hosted Whisper with fallback to the Whisper API."""
 
 from __future__ import annotations
 
@@ -54,7 +54,9 @@ def normalize_transcription(value: Any) -> TranscriptionResult:
     )
 
 
-_WHISPER_MODEL = None
+_GROQ_CLIENT = None
+
+GROQ_STT_MODEL = "whisper-large-v3-turbo"
 
 FALLBACK_STT_PROMPT = """SAMPLE_TRANSCRIPT_RESPONSE_FOR_TESTING"""
 
@@ -205,29 +207,38 @@ def extract_audio_from_video(video_path: str, target_wav: str) -> str:
     return target_wav
 
 
-def _whisper_model_size() -> str:
-    """Only the tiny/base models fit the CPU budget of the free tier."""
-    configured = (settings.whisper_model or "base").strip().lower()
-    return "tiny" if configured == "tiny" else "base"
+def _get_groq_client():
+    """Return a cached Groq client, or raise if no API key is configured."""
+    global _GROQ_CLIENT
+    if _GROQ_CLIENT is None:
+        api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+        if not api_key:
+            raise TranscriptionError(
+                "GROQ_API_KEY is not configured; cannot transcribe audio."
+            )
+        from groq import Groq
+
+        _GROQ_CLIENT = Groq(api_key=api_key)
+    return _GROQ_CLIENT
 
 
-def load_whisper_model():
-    """Load the int8 faster-whisper model once, normally at server startup."""
-    global _WHISPER_MODEL
-    if _WHISPER_MODEL is None:
-        from faster_whisper import WhisperModel
-
-        size = _whisper_model_size()
-        started = time.time()
-        logger.info("Starting Whisper model load (%s, int8, CPU)...", size)
-        _WHISPER_MODEL = WhisperModel(size, device="cpu", compute_type="int8")
-        logger.info("Whisper model load finished in %.2fs", time.time() - started)
-    return _WHISPER_MODEL
+def _transcription_field(obj: Any, name: str, default: Any = "") -> Any:
+    """Read a field from either a dict or an SDK response object."""
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
 
 
-def _load_local_model():
-    """Return the process-wide model (preloaded in the FastAPI lifespan)."""
-    return load_whisper_model()
+def _transcription_text(transcription: Any) -> str:
+    """Extract the transcript text, falling back to verbose_json segments."""
+    text = (_transcription_field(transcription, "text") or "").strip()
+    if text:
+        return text
+    segments = _transcription_field(transcription, "segments") or []
+    parts = [
+        _transcription_field(segment, "text") or "" for segment in segments
+    ]
+    return "".join(parts).strip()
 
 
 def _bundled_ffmpeg_name() -> str:
@@ -257,23 +268,28 @@ def _ensure_ffmpeg_on_path() -> None:
         logger.debug("Could not stage bundled ffmpeg: %s", exc)
 
 
-def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str, str]:
-    """Transcribe with faster-whisper and return (text, detected language)."""
-    _ensure_ffmpeg_on_path()
-    model = _load_local_model()
+def _transcribe_groq(audio_path: str, language: str | None = None) -> tuple[str, str]:
+    """Transcribe with Groq's hosted Whisper API and return (text, language)."""
+    client = _get_groq_client()
     lang = (language or settings.whisper_lang or "").strip()
     kwargs = {"language": lang} if lang else {}
-    kwargs.update({"beam_size": 1, "condition_on_previous_text": False})
-    raw = model.transcribe(audio_path, **kwargs)
-    if isinstance(raw, tuple):
-        # faster-whisper returns (segment_iterator, transcription_info).
-        segments, info = raw[0], raw[1]
-        text = "".join(segment.text for segment in segments).strip()
-        detected = (getattr(info, "language", "") or lang or "").strip()
-    else:
-        text = (raw.get("text") or "").strip()
-        detected = (raw.get("language") or lang or "").strip()
+    with open(audio_path, "rb") as file:
+        transcription = client.audio.transcriptions.create(
+            file=file,
+            model=GROQ_STT_MODEL,
+            response_format="verbose_json",
+            **kwargs,
+        )
+    text = _transcription_text(transcription)
+    detected = (_transcription_field(transcription, "language") or lang or "").strip()
     return text, detected
+
+
+def _transcribe_local(
+    audio_path: str, language: str | None = None
+) -> tuple[str, str]:
+    """Backward-compatible entry point for the former local engine (now Groq)."""
+    return _transcribe_groq(audio_path, language)
 
 
 def _transcribe_api(audio_path: str, language: str | None = None) -> str:
@@ -308,7 +324,8 @@ def translate_to_english(text: str, source_lang: str = "") -> str:
 
     label = lang or "Urdu"
     prompt = (
-        f"The following text was transcribed from {label} speech by Whisper. "
+        f"The following text was transcribed from {label} speech by an automatic "
+        "speech recognizer. "
         "Translate it faithfully into English. Preserve the speaker's meaning, "
         "word count, numbers, hesitations and filler words. Do NOT clean up, "
         "summarise, paraphrase, add or remove content. Return ONLY the English "
@@ -345,7 +362,7 @@ def transcribe_audio(
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
     start = time.time()
-    logger.info("Starting Whisper transcription pipeline...")
+    logger.info("Starting Groq transcription pipeline...")
     text = ""
     engine_worked = False
     detected_language = (language or settings.whisper_lang or "").strip()
@@ -355,16 +372,16 @@ def transcribe_audio(
                 _transcribe_local,
                 audio_path,
                 language,
-                label="Whisper transcription",
+                label="Groq transcription",
             )
             engine_worked = True
             detected_language = detected_language or local_language
             if not text.strip():
-                logger.warning("Local Whisper returned an empty transcript.")
+                logger.warning("Groq Whisper returned an empty transcript.")
         except StepTimeoutError:
             raise
         except Exception as exc:
-            logger.warning("Local Whisper failed (%s).", exc)
+            logger.warning("Groq transcription failed (%s).", exc)
 
     if not text.strip() and settings.has_llm():
         try:
@@ -380,10 +397,13 @@ def transcribe_audio(
         except Exception as exc:
             logger.warning("Whisper API failed (%s).", exc)
 
-    logger.info("Whisper transcription pipeline finished in %.2fs", time.time() - start)
+    logger.info(
+        "Groq transcription pipeline finished in %.2fs", time.time() - start
+    )
     if not engine_worked:
         raise TranscriptionError(
-            "Transcription unavailable: no Whisper model or API could transcribe the audio."
+            "Transcription unavailable: no Groq or Whisper API could transcribe "
+            "the audio."
         )
     text = text.strip()
     if not text:

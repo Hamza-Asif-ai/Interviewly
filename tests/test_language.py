@@ -24,22 +24,26 @@ def test_urdu_fillers_are_counted(monkeypatch) -> None:
     assert counts["matlab"] == 2
 
 
-def test_language_override_is_passed_to_whisper(monkeypatch, tmp_path) -> None:
+def test_language_override_is_passed_to_groq(monkeypatch, tmp_path) -> None:
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"RIFF")
     recorded: dict = {}
 
-    class FakeModel:
-        def transcribe(self, path, **kwargs):
+    class FakeTranscriptions:
+        def create(self, **kwargs):
             recorded.update(kwargs)
-            return {"text": "hello world", "language": "en"}
+            return SimpleNamespace(text="hello world", language="en")
 
-    monkeypatch.setattr(transcription, "_load_local_model", lambda: FakeModel())
-    monkeypatch.setattr(transcription, "_ensure_ffmpeg_on_path", lambda: None)
+    fake_client = SimpleNamespace(
+        audio=SimpleNamespace(transcriptions=FakeTranscriptions())
+    )
+    monkeypatch.setattr(transcription, "_get_groq_client", lambda: fake_client)
     monkeypatch.setattr(transcription.settings, "whisper_api_enabled", False)
     monkeypatch.setattr(transcription.settings, "whisper_lang", "")
     result = transcription.transcribe_audio(str(audio), language="ur")
     assert recorded["language"] == "ur"
+    assert recorded["model"] == transcription.GROQ_STT_MODEL
+    assert recorded["response_format"] == "verbose_json"
     assert result.original == "hello world"
 
 
@@ -47,12 +51,14 @@ def test_detected_urdu_is_translated(monkeypatch, tmp_path) -> None:
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"RIFF")
 
-    class FakeModel:
-        def transcribe(self, path, **kwargs):
-            return {"text": "سلام دنیا", "language": "ur"}
+    class FakeTranscriptions:
+        def create(self, **kwargs):
+            return SimpleNamespace(text="سلام دنیا", language="ur")
 
-    monkeypatch.setattr(transcription, "_load_local_model", lambda: FakeModel())
-    monkeypatch.setattr(transcription, "_ensure_ffmpeg_on_path", lambda: None)
+    fake_client = SimpleNamespace(
+        audio=SimpleNamespace(transcriptions=FakeTranscriptions())
+    )
+    monkeypatch.setattr(transcription, "_get_groq_client", lambda: fake_client)
     monkeypatch.setattr(transcription.settings, "whisper_api_enabled", False)
     monkeypatch.setattr(transcription.settings, "whisper_lang", "")
     monkeypatch.setattr(
