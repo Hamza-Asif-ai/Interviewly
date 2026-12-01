@@ -26,13 +26,9 @@ COPY requirements.txt .
 RUN pip install --upgrade pip "setuptools<82" wheel && \
     pip install --no-build-isolation -r requirements.txt
 
-# Pre-download the int8 Whisper and MediaPipe models into the image so the first
-# request never needs network access to fetch model weights. The app enforces
-# tiny/base only, regardless of the value supplied at build/run time.
-ARG WHISPER_MODEL=base
-ENV WHISPER_MODEL=${WHISPER_MODEL}
-RUN python -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8')" && \
-    python -c "import mediapipe as mp; h = mp.solutions.holistic.Holistic(); h.close()"
+# Pre-download the MediaPipe model into the image so the first request never
+# needs network access to fetch model weights.
+RUN python -c "import mediapipe as mp; h = mp.solutions.holistic.Holistic(); h.close()"
 
 COPY . .
 
