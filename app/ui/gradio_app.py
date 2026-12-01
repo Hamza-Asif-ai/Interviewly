@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import html
 import json
 import logging
@@ -426,6 +427,7 @@ def _analyze_practice_handler(
         visual_metrics = analyze_video(video_path)
         scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
         review = _run(analyze_report_with_llm(scorecard))
+        gc.collect()
 
         db = SessionLocal()
         try:

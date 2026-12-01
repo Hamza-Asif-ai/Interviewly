@@ -22,7 +22,8 @@ chromadb==0.5.23
 
 # Speech-to-text: faster-whisper (CTranslate2 int8); original openai-whisper is NOT used
 faster-whisper==1.1.0
-torch==2.5.1
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1+cpu
 tiktoken==0.7.0
 
 # Audio signal analysis

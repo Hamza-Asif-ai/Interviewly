@@ -64,7 +64,9 @@ class Settings:
             "PRACTICE_FALLBACK_PATH",
             str(BASE_DIR / "data" / "practice_scorecard_fallback.json"),
         )
-        self.whisper_model: str = os.getenv("WHISPER_MODEL", "base")
+        # "base" balances quality and RAM on 512MB; allow "tiny" for tighter limits.
+        whisper = os.getenv("WHISPER_MODEL", "base").strip().lower()
+        self.whisper_model: str = "tiny" if whisper == "tiny" else "base"
         # Empty WHISPER_LANG => auto-detect the spoken language.
         self.whisper_lang: str = os.getenv("WHISPER_LANG", "").strip()
         self.max_upload_mb: int = int(os.getenv("MAX_UPLOAD_MB", "50"))

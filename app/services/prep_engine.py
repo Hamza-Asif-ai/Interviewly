@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import re
@@ -11,9 +12,6 @@ import uuid
 import warnings
 from functools import lru_cache
 from typing import Any, Dict, List
-
-from sentence_transformers import SentenceTransformer
-import chromadb
 
 from ..config import settings
 from .llm import achat_completion, extract_faithful_json
@@ -28,8 +26,10 @@ class PrepGuideError(RuntimeError):
 
 
 @lru_cache(maxsize=1)
-def get_embedder() -> SentenceTransformer:
+def get_embedder():
     """Return the cached phrase-embedding model (loaded exactly once)."""
+    from sentence_transformers import SentenceTransformer
+
     logger.info("Loading embedding model 'all-MiniLM-L6-v2' (first call only).")
     return SentenceTransformer("all-MiniLM-L6-v2")
 
@@ -337,6 +337,8 @@ class PrepEngine:
     """Generate interview prep guides from CV, JD and company overview."""
 
     def __init__(self, session_id: str) -> None:
+        import chromadb
+
         self.session_id = session_id
         # Unique per-instantiation collection so repeated generation never
         # collides and no cleanup/delete is required.
@@ -362,6 +364,9 @@ class PrepEngine:
                 self.collection_name,
                 exc,
             )
+        finally:
+            self._chroma_client = None
+            gc.collect()
 
     def index_documents(
         self, cv_text: str, job_description: str, company_overview: str

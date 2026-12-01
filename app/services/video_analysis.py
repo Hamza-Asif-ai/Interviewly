@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import os
@@ -303,6 +304,7 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
         eye_contact_percent,
     )
     logger.info("MediaPipe analysis finished in %.2fs", time.time() - start)
+    gc.collect()
     return {
         "face_detection_percent": face_detection_percent,
         "eye_contact_percent": eye_contact_percent,

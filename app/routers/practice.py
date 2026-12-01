@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..models import AnalysisReport, PracticeVideo, Session as DBSession
+import gc
+
 from ..services import (
     analyze_audio,
     analyze_report_with_llm,
@@ -169,6 +171,7 @@ async def upload_practice_video(
         review = await await_with_timeout(
             analyze_report_with_llm(scorecard), label="Gemini scorecard review"
         )
+        gc.collect()
 
         access_token = secrets.token_urlsafe(24)
         report = AnalysisReport(

@@ -27,3 +27,7 @@ data/pdfs/*
 Thumbs.db
 .vscode/
 .idea/
+
+#data/uploads/
+data/uploads/
+.env

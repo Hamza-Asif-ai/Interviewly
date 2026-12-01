@@ -17,8 +17,8 @@ PORT = int(os.getenv("PORT", "7860"))
 
 
 def main() -> None:
-    """Run the Interviewly server on 0.0.0.0:7860."""
-    uvicorn.run("app.main:app", host=HOST, port=PORT, reload=False)
+    """Run the Interviewly server on 0.0.0.0:7860 with a single worker."""
+    uvicorn.run("app.main:app", host=HOST, port=PORT, reload=False, workers=1)
 
 
 if __name__ == "__main__":

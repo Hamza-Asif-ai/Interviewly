@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -402,6 +403,7 @@ def transcribe_audio(
         candidate = translate_to_english(text, source)
         if candidate.strip() and candidate.strip() != text:
             translation = candidate.strip()
+    gc.collect()
     return TranscriptionResult(
         original=text, translation=translation, language=detected_language
     )
