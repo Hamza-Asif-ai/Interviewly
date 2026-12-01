@@ -105,9 +105,9 @@ def health() -> dict:
 
 
 gradio_app = build_gradio_app()
-gradio_app.queue()
+gradio_app.queue(default_concurrency_limit=1)
 app = gr.mount_gradio_app(
-    app, gradio_app, path="/", max_file_size=settings.max_upload_bytes
+    app, gradio_app, path="/", max_file_size="100mb"
 )
 
 if __name__ == "__main__":
