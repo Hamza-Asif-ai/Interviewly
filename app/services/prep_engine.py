@@ -6,12 +6,15 @@ import asyncio
 import gc
 import json
 import logging
+import os
 import re
 import time
 import uuid
 import warnings
 from functools import lru_cache
 from typing import Any, Dict, List
+
+import chromadb
 
 from ..config import settings
 from .llm import achat_completion, extract_faithful_json
@@ -22,7 +25,15 @@ logger = logging.getLogger(__name__)
 
 
 class PrepGuideError(RuntimeError):
-    """Raised when a real, CV-grounded prep guide could not be generated."""
+    """Raised when a real, CV-grounded prep guide could not be generated.
+
+    ``user_message`` holds a safe, actionable message that the UI may show.
+    When it is absent, callers must keep the raw exception text private.
+    """
+
+    def __init__(self, message: str, user_message: str | None = None) -> None:
+        super().__init__(message)
+        self.user_message = user_message
 
 
 @lru_cache(maxsize=1)
@@ -337,12 +348,20 @@ class PrepEngine:
     """Generate interview prep guides from CV, JD and company overview."""
 
     def __init__(self, session_id: str) -> None:
-        import chromadb
-
         self.session_id = session_id
         # Unique per-instantiation collection so repeated generation never
         # collides and no cleanup/delete is required.
         self.collection_name = f"prep_{session_id}_{uuid.uuid4().hex[:8]}"
+        # Ensure the configured local Chroma directory exists. Collections are
+        # ephemeral (in-memory), so a missing/read-only path must never fail.
+        try:
+            os.makedirs(settings.chroma_dir, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Could not prepare Chroma directory %s (%s); using in-memory storage.",
+                settings.chroma_dir,
+                exc,
+            )
         self._chroma_client = chromadb.EphemeralClient()
         self.cv_text: str = ""
         self.job_description: str = ""
@@ -468,7 +487,12 @@ class PrepEngine:
         if not settings.has_llm():
             raise PrepGuideError(
                 "No LLM is configured. Add an API key to generate a CV-grounded "
-                "guide, or enable Fast Mode for a clearly labelled demo."
+                "guide, or enable Fast Mode for a clearly labelled demo.",
+                user_message=(
+                    "OpenAI/Gemini API key not found. Set OPENAI_API_KEY or "
+                    "GEMINI_API_KEY in the environment, or enable Fast Mode for a "
+                    "clearly labelled demo."
+                ),
             )
 
         last_error: Exception | None = None
@@ -560,7 +584,12 @@ class PrepEngine:
         logger.debug("Final prep generation error: %s", last_error)
         raise PrepGuideError(
             f"LLM unavailable after {settings.prep_retries} attempts. "
-            "Retry later, or enable Fast Mode for a clearly labelled demo guide."
+            "Retry later, or enable Fast Mode for a clearly labelled demo guide.",
+            user_message=(
+                "The LLM did not return a usable guide. Check that "
+                "OPENAI_API_KEY/GEMINI_API_KEY is valid and has quota, then retry. "
+                "You can also enable Fast Mode for a clearly labelled demo."
+            ),
         )
 
     def _retrieve_all(

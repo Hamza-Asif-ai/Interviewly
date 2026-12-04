@@ -28,9 +28,10 @@ class Settings:
     def __init__(self) -> None:
         # Gemini is reached through its OpenAI-compatible endpoint. Support both
         # the generic key name and Gemini's own environment variable.
-        self.gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+        self.gemini_api_key: str = (os.environ.get("GEMINI_API_KEY") or "").strip()
         self.openai_api_key: str = (
-            os.getenv("OPENAI_API_KEY", "").strip() or self.gemini_api_key.strip()
+            (os.environ.get("OPENAI_API_KEY") or "").strip()
+            or self.gemini_api_key
         )
         self.openai_base_url: str = os.getenv(
             "OPENAI_BASE_URL",

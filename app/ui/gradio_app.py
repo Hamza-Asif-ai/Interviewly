@@ -194,6 +194,12 @@ def _generate_prep_handler(
             cv_text = extract_text_from_file(cv_file)
         except CVParseError as exc:
             raise gr.Error(f"Could not parse CV: {exc}") from exc
+        except Exception as exc:
+            logger.error("Unexpected CV parse failure: %s", traceback.format_exc())
+            raise gr.Error(
+                "Could not parse CV. Please check the file is a valid PDF, DOCX "
+                "or TXT document and try again."
+            ) from exc
 
         if len(cv_text) > settings.max_input_chars:
             raise gr.Error(
@@ -268,15 +274,20 @@ def _generate_prep_handler(
         return _guide_to_markdown(guide), pdf_path
     except gr.Error:
         raise
-    except PrepGuideError:
+    except PrepGuideError as exc:
+        traceback.print_exc()
         logger.warning("Prep generation unavailable: %s", traceback.format_exc())
+        user_message = getattr(exc, "user_message", None)
+        if user_message:
+            return f"Error: {user_message}", None
         raise gr.Error(
             "Prep guide generation is unavailable. Retry later, or enable Fast Mode "
             "for a clearly labelled demo."
         ) from None
-    except Exception:  # pragma: no cover
+    except Exception as e:  # pragma: no cover
+        traceback.print_exc()
         logger.error("Prep generation failed: %s", traceback.format_exc())
-        raise gr.Error("Prep generation failed. Please retry shortly.") from None
+        return f"Error: {str(e)}", None
     finally:
         _delete_temp_file(cv_file)
 

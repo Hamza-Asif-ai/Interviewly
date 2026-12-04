@@ -70,8 +70,13 @@ def get_client() -> OpenAI:
     """Return a cached synchronous OpenAI-compatible client."""
     global _CACHED_CLIENT
     if _CACHED_CLIENT is None:
+        if not settings.openai_api_key:
+            raise RuntimeError(
+                "OpenAI/Gemini API key not found. Set OPENAI_API_KEY or "
+                "GEMINI_API_KEY in the environment."
+            )
         _CACHED_CLIENT = OpenAI(
-            api_key=settings.openai_api_key or "dummy",
+            api_key=settings.openai_api_key,
             base_url=settings.openai_base_url,
         )
     return _CACHED_CLIENT
