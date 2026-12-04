@@ -469,9 +469,19 @@ def _analyze_practice_handler(
         raise
     except NoSpeechError:
         raise gr.Error(NO_SPEECH_MESSAGE) from None
-    except Exception:  # pragma: no cover
+    except Exception as e:  # pragma: no cover
+        traceback.print_exc()
         logger.error("Practice analysis failed: %s", traceback.format_exc())
-        raise gr.Error("Analysis failed. Please retry with a clear video.") from None
+        error_text = f"Error: {e}"
+        return (
+            0,
+            0,
+            0,
+            0,
+            [["Error", str(e), ""]],
+            error_text,
+            error_text,
+        )
     finally:
         for path_ in (audio_path, video_path, video):
             _delete_temp_file(path_)

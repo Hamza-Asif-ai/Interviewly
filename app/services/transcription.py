@@ -18,6 +18,10 @@ from .timing import StepTimeoutError, run_with_timeout, step_budget
 
 logger = logging.getLogger(__name__)
 
+FFMPEG_INSTALL_HINT = (
+    "FFmpeg is not installed. Please install it using 'winget install ffmpeg'"
+)
+
 
 class TranscriptionError(RuntimeError):
     """No transcription engine was available for the audio file."""
@@ -80,7 +84,7 @@ def _get_ffmpeg_exe() -> str:
     except Exception as exc:
         _FFMPEG_EXE = ""
         raise RuntimeError(
-            f"ffmpeg not found. Install it (apt-get install ffmpeg) and retry: {exc}"
+            f"{FFMPEG_INSTALL_HINT} (bundled imageio-ffmpeg fallback failed: {exc})"
         ) from exc
 
 
@@ -167,9 +171,7 @@ def extract_audio_from_video(video_path: str, target_wav: str) -> str:
     Raises RuntimeError if ffmpeg is unavailable or the extraction fails.
     """
     if not ffmpeg_available():
-        raise RuntimeError(
-            "ffmpeg not found. Install it (apt-get install ffmpeg) and retry."
-        )
+        raise RuntimeError(FFMPEG_INSTALL_HINT)
     Path(target_wav).parent.mkdir(parents=True, exist_ok=True)
     command = [
         _get_ffmpeg_exe(),
