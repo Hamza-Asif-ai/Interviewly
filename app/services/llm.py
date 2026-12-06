@@ -164,8 +164,12 @@ async def achat_completion(
     A fresh client is created per call: caching AsyncOpenAI across Gradio's
     per-click event loops reuses a closed HTTP session.
     """
+    if not (settings.openai_api_key or settings.gemini_api_key):
+        raise RuntimeError(
+            "No LLM API key configured. Set OPENAI_API_KEY or GEMINI_API_KEY."
+        )
     client = AsyncOpenAI(
-        api_key=settings.openai_api_key or "dummy",
+        api_key=settings.openai_api_key,
         base_url=settings.openai_base_url,
     )
     candidates = _model_candidates(model or settings.llm_model)

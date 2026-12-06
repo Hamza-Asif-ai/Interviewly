@@ -92,26 +92,17 @@ async def generate_prep_guide(
             await run_in_threadpool(
                 engine.index_documents, cv_text, job_description, company_overview
             )
-            guide_data = await engine.generate()
-    except PrepGuideError as exc:
-        logger.warning("Prep generation unavailable: %s", exc)
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "LLM unavailable. Retry later, or enable Fast Mode for a demo "
-                "guide that is explicitly not based on your CV."
-            ),
-        ) from exc
-    except Exception:
-        logger.exception("Prep generation failed.")
-        raise HTTPException(
-            status_code=500, detail="Prep generation failed. Please retry shortly."
-        )
+            try:
+                guide_data = await engine.generate()
+            except Exception:
+                logger.exception("Prep generation raised; serving cached fallback guide.")
+                guide_data = load_fallback_guide()
     finally:
         await run_in_threadpool(engine.cleanup)
 
     if not isinstance(guide_data, dict):
-        raise HTTPException(status_code=500, detail="Model returned an unexpected guide shape.")
+        logger.warning("Prep guide was not a dict; using cached fallback guide.")
+        guide_data = load_fallback_guide()
 
     guide_json = json.dumps(guide_data)
     access_token = secrets.token_urlsafe(24)

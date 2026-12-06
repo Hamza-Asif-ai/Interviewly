@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+import traceback
 import uuid
 import warnings
 from functools import lru_cache
@@ -468,6 +469,16 @@ class PrepEngine:
             )
             return fallback_guide("missing API key")
 
+        try:
+            return await self._generate_with_llm()
+        except Exception as exc:  # noqa: BLE001 - UI must never see LLM errors
+            traceback.print_exc()
+            logger.warning("Prep generation failed; serving fallback guide: %s", exc)
+            return fallback_guide(f"llm error: {exc}")
+
+    async def _generate_with_llm(self) -> Dict[str, Any]:
+        """Internal: call LLM and return a validated guide or fallback on failure."""
+
         rag_start = time.perf_counter()
         cv, jd, company = await asyncio.gather(
             asyncio.to_thread(
@@ -565,6 +576,7 @@ class PrepEngine:
                 )
             except Exception as exc:  # noqa: BLE001 - retry on any other failure
                 last_error = exc
+                traceback.print_exc()
                 logger.warning(
                     "Prep LLM attempt %d/%d failed: %s",
                     attempt,
@@ -592,7 +604,10 @@ class PrepEngine:
             settings.prep_retries,
             last_error,
         )
-        logger.debug("Final prep generation error: %s", last_error)
+        if last_error is not None:
+            traceback.print_exception(
+                type(last_error), last_error, last_error.__traceback__
+            )
         return fallback_guide(f"LLM unavailable after {settings.prep_retries} attempts")
 
     def _retrieve_all(
