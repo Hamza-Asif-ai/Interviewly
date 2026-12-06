@@ -17,7 +17,7 @@ from typing import Any, Dict, List
 import chromadb
 
 from ..config import settings
-from .llm import achat_completion, extract_faithful_json
+from .llm import achat_completion, extract_faithful_json, strip_markdown_fences
 
 warnings.filterwarnings("ignore")
 
@@ -235,7 +235,7 @@ def _chunk_text(text: str, chunk_size: int = 1200, overlap: int = 150) -> List[s
 
 def _salvage_json(content: str) -> Dict[str, Any]:
     """Leniently salvage a guide dict from imperfect model JSON output."""
-    text = (content or "").strip()
+    text = strip_markdown_fences(content)
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
@@ -344,6 +344,19 @@ def load_fallback_guide() -> Dict[str, Any]:
     return guide
 
 
+FALLBACK_NOTE = "(Note: Live LLM failed, showing cached demo data)"
+
+
+def fallback_guide(reason: str | None = None) -> Dict[str, Any]:
+    """Return a copy of the cached fallback guide, flagged for the UI."""
+    guide = dict(load_fallback_guide())
+    guide["_fallback"] = True
+    guide["_fallback_note"] = FALLBACK_NOTE
+    if reason:
+        logger.warning("Serving cached fallback prep guide: %s", reason)
+    return guide
+
+
 class PrepEngine:
     """Generate interview prep guides from CV, JD and company overview."""
 
@@ -448,6 +461,13 @@ class PrepEngine:
 
     async def generate(self) -> Dict[str, Any]:
         """Build the prompt from retrieval context and generate the guide."""
+        if not settings.has_llm():
+            logger.warning(
+                "No LLM API key configured; serving cached fallback prep guide "
+                "instead of calling the API."
+            )
+            return fallback_guide("missing API key")
+
         rag_start = time.perf_counter()
         cv, jd, company = await asyncio.gather(
             asyncio.to_thread(
@@ -484,16 +504,6 @@ class PrepEngine:
             {"role": "system", "content": PREP_SYSTEM_PROMPT},
             {"role": "user", "content": context_block},
         ]
-        if not settings.has_llm():
-            raise PrepGuideError(
-                "No LLM is configured. Add an API key to generate a CV-grounded "
-                "guide, or enable Fast Mode for a clearly labelled demo.",
-                user_message=(
-                    "OpenAI/Gemini API key not found. Set OPENAI_API_KEY or "
-                    "GEMINI_API_KEY in the environment, or enable Fast Mode for a "
-                    "clearly labelled demo."
-                ),
-            )
 
         last_error: Exception | None = None
         for attempt in range(1, settings.prep_retries + 1):
@@ -577,20 +587,13 @@ class PrepEngine:
                 ]
 
         logger.warning(
-            "Prep guide generation failed after %d attempts (%s).",
+            "Prep guide generation failed after %d attempts (%s); serving cached "
+            "fallback guide.",
             settings.prep_retries,
             last_error,
         )
         logger.debug("Final prep generation error: %s", last_error)
-        raise PrepGuideError(
-            f"LLM unavailable after {settings.prep_retries} attempts. "
-            "Retry later, or enable Fast Mode for a clearly labelled demo guide.",
-            user_message=(
-                "The LLM did not return a usable guide. Check that "
-                "OPENAI_API_KEY/GEMINI_API_KEY is valid and has quota, then retry. "
-                "You can also enable Fast Mode for a clearly labelled demo."
-            ),
-        )
+        return fallback_guide(f"LLM unavailable after {settings.prep_retries} attempts")
 
     def _retrieve_all(
         self, query: str, source: str, bounded: bool = True

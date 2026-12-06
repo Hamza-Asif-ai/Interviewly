@@ -85,11 +85,17 @@ def test_retrieval_runs_off_event_loop(monkeypatch) -> None:
         return await original_to_thread(func, *args, **kwargs)
 
     monkeypatch.setattr(prep_engine.asyncio, "to_thread", tracked_to_thread)
-    monkeypatch.setattr(prep_engine.settings, "has_llm", lambda: False)
+    monkeypatch.setattr(prep_engine.settings, "has_llm", lambda: True)
+    monkeypatch.setattr(prep_engine.settings, "prep_retries", 1)
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("LLM offline")
+
+    monkeypatch.setattr(prep_engine, "achat_completion", fail)
     engine = prep_engine.PrepEngine("test")
     monkeypatch.setattr(engine, "_retrieve_all", lambda query, source, bounded=True: "")
-    with pytest.raises(prep_engine.PrepGuideError):
-        asyncio.run(engine.generate())
+    guide = asyncio.run(engine.generate())
+    assert guide.get("_fallback") is True
     assert len(calls) >= 3
 
 

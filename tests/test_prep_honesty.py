@@ -91,16 +91,15 @@ def test_no_private_fallback_method() -> None:
     assert not hasattr(PrepEngine, "_fallback_guide")
 
 
-def test_generate_raises_without_llm(monkeypatch) -> None:
+def test_generate_falls_back_without_llm(monkeypatch) -> None:
     from app.services import prep_engine
 
     monkeypatch.setattr(prep_engine.settings, "has_llm", lambda: False)
     engine = PrepEngine("test")
-    monkeypatch.setattr(
-        engine, "_retrieve_all", lambda query, source, bounded=True: ""
-    )
-    with pytest.raises(PrepGuideError):
-        asyncio.run(engine.generate())
+    guide = asyncio.run(engine.generate())
+    assert guide.get("_fallback") is True
+    assert guide.get("_fallback_note")
+    assert guide["technical_questions"]
 
 
 def test_markdown_labels_demo_data() -> None:

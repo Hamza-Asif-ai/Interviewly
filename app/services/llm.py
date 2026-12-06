@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List, Sequence
 
@@ -253,16 +254,26 @@ async def parallel_chat_completions(
     return list(results)
 
 
+def strip_markdown_fences(content: str) -> str:
+    """Remove surrounding markdown code fences from an LLM response."""
+    text = (content or "").strip()
+    if not text.startswith("```"):
+        return text
+    text = text[3:].lstrip()
+    text = re.sub(
+        r"^(?:json|javascript|js)\b", "", text, flags=re.IGNORECASE
+    ).lstrip()
+    match = re.search(r"```\s*$", text)
+    if match:
+        text = text[: match.start()].rstrip()
+    return text.strip()
+
+
 def parse_json_response(content: str) -> Any:
     """Parse a strict-JSON response from the model, tolerating markdown fences."""
-    text = (content or "").strip()
+    text = strip_markdown_fences(content)
     if not text:
         raise ValueError("LLM returned empty content; expected a JSON object.")
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.startswith("json"):
-            text = text[4:]
-        text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:

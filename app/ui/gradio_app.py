@@ -123,6 +123,9 @@ def _guide_to_markdown(guide: Dict[str, Any]) -> str:
                 "",
             ]
         )
+        note = guide.get("_fallback_note")
+        if note:
+            lines.extend([f"> {note}", ""])
 
     lines.append("## Technical Questions")
     for i, item in enumerate(guide.get("technical_questions", []), start=1):
