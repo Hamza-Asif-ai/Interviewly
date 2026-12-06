@@ -208,9 +208,9 @@ def extract_audio_from_video(video_path: str, target_wav: str) -> str:
 
 
 def _whisper_model_size() -> str:
-    """Only the tiny/base models fit the CPU budget of the free tier."""
+    """Pick the configured model, defaulting to base for the CPU budget."""
     configured = (settings.whisper_model or "base").strip().lower()
-    return "tiny" if configured == "tiny" else "base"
+    return configured if configured in ("tiny", "base", "small") else "base"
 
 
 def load_whisper_model():
@@ -264,8 +264,19 @@ def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str
     _ensure_ffmpeg_on_path()
     model = _load_local_model()
     lang = (language or settings.whisper_lang or "").strip()
-    kwargs = {"language": lang} if lang else {}
-    kwargs.update({"beam_size": 1, "condition_on_previous_text": False})
+    kwargs: Dict[str, Any] = {"language": lang} if lang else {}
+    # A small beam keeps domain terms accurate; the initial prompt biases the
+    # decoder toward interview vocabulary and proper nouns. Disabling
+    # condition_on_previous_text stops hallucination loops on long clips.
+    kwargs.update(
+        {
+            "beam_size": settings.whisper_beam_size,
+            "condition_on_previous_text": False,
+            "temperature": 0.0,
+        }
+    )
+    if settings.whisper_initial_prompt:
+        kwargs["initial_prompt"] = settings.whisper_initial_prompt
     raw = model.transcribe(audio_path, **kwargs)
     if isinstance(raw, tuple):
         # faster-whisper returns (segment_iterator, transcription_info).
@@ -284,12 +295,15 @@ def _transcribe_api(audio_path: str, language: str | None = None) -> str:
 
     client = get_client()
     lang = (language or settings.whisper_lang or "").strip()
-    kwargs = {"language": lang} if lang else {}
+    kwargs: Dict[str, Any] = {"language": lang} if lang else {}
+    if settings.whisper_initial_prompt:
+        kwargs["prompt"] = settings.whisper_initial_prompt
     with open(audio_path, "rb") as audio_file:
         response = client.audio.transcriptions.create(
             model="whisper-1",
             file=audio_file,
             timeout=GEMINI_REQUEST_TIMEOUT,
+            temperature=0.0,
             **kwargs,
         )
     return getattr(response, "text", "") or ""

@@ -1,9 +1,9 @@
 {
   "scorecard": {
-    "content_score": 7.3,
-    "speech_score": 8.44,
+    "content_score": 7.28,
+    "speech_score": 8.82,
     "visual_score": 7.51,
-    "overall_score": 7.71,
+    "overall_score": 7.81,
     "text_metrics": {
       "word_count": 136,
       "words_per_minute": 136.0,
@@ -16,6 +16,7 @@
       "conciseness_score": 7.7,
       "star_score": 7.5,
       "relevance_score": 7.2,
+      "question_type": "behavioral",
       "scoring_mode": "demo"
     },
     "speech_metrics": {
@@ -40,21 +41,20 @@
   "review": {
     "scoring_mode": "demo",
     "strengths": [
-      "Clear STAR structure: the answer moves naturally through Situation, Task, Action and Result.",
+      "Clear STAR flow from the situation through the action to the result.",
       "Strong eye contact and stable posture keep the interviewer engaged throughout.",
-      "A confident, steady speaking pace near the 120-160 words-per-minute ideal.",
-      "You connect your answer directly to the question's intent with relevant examples."
+      "A steady, comfortable pace around 136 words per minute.",
+      "Specific, quantified impact: report turnaround dropped by around 40 percent."
     ],
     "weaknesses": [
-      "Filler words (um/like) appear about 2 per minute; aim for under 4 per minute.",
-      "The opening could be tighter - state the situation in one sentence before adding detail.",
-      "One result metric is implied rather than stated; quantify outcomes where possible."
+      "The result could include the absolute time saved alongside the 40 percent improvement.",
+      "The opening names the role and goal but could state the challenge in one sharper sentence.",
+      "The closing reflection could be shortened to keep momentum."
     ],
     "improvement_tips": [
-      "Rehearse the answer aloud with a timer and record yourself weekly to track filler-word trends.",
-      "Open every answer with a single sentence that names the role, the goal, and the challenge.",
-      "End each answer with a concrete, measurable result (e.g., a percentage, a time saving, or a revenue figure).",
-      "Slow down slightly around key points so important metrics land clearly."
+      "Add the original report turnaround time next to the 40 percent figure.",
+      "Open with one sentence that states the role, the goal, and the challenge.",
+      "Close with one sentence on what you would do differently, then stop."
     ]
   },
   "transcript": "In my previous role, um, as a data analyst at ACME Analytics, the operations team needed faster access to weekly business reports. My task was to rebuild the reporting pipeline so stakeholders could trust the numbers without waiting for a manual backlog. I started by mapping the current process, then, like, wrote SQL stored procedures to automate the data pulls and designed a Power BI dashboard on a star schema with clear KPI definitions agreed with the team. I also documented the pipeline so anyone could re-run it. As a result, report turnaround dropped by around 40 percent, and the same automated pipeline is still used every month. In the future I would double check the definition of each metric with the stakeholders even earlier, because agreeing on definitions up front saved us the most rework.",

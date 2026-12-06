@@ -305,6 +305,31 @@ def _generate_prep_handler(
 # --------------------------------------------------------------------------- #
 #  PRACTICE TAB
 # --------------------------------------------------------------------------- #
+_COUNT_METRIC_KEYS = {
+    "filler_word_count",
+    "filler_word_counts",
+    "word_count",
+    "pause_count",
+    "face_frames",
+    "frames_analyzed",
+}
+_FILLER_METRIC_KEYS = {
+    "filler_word_count",
+    "filler_word_counts",
+    "filler_words_per_minute",
+}
+
+
+def _display_metric_value(key: str, value: Any) -> Any:
+    """Render counts as integers so leaked ratios never show as decimals."""
+    if key in _COUNT_METRIC_KEYS:
+        try:
+            return int(round(float(value)))
+        except (TypeError, ValueError):
+            return value
+    return value
+
+
 def _metrics_table(scorecard: Dict[str, Any]) -> List[List[Any]]:
     """Flatten metrics into a rows table for display."""
     rows: List[List[Any]] = []
@@ -315,13 +340,27 @@ def _metrics_table(scorecard: Dict[str, Any]) -> List[List[Any]]:
     }
     for category, metrics in groups.items():
         for key, value in metrics.items():
+            if category != "Text" and key in _FILLER_METRIC_KEYS:
+                continue
             if isinstance(value, dict):
                 for subkey, subvalue in value.items():
                     if subvalue is not None:
                         label = f"{key.replace('_', ' ').title()}: {subkey.replace('_', ' ').title()}"
-                        rows.append([category, label, subvalue])
+                        rows.append(
+                            [
+                                category,
+                                label,
+                                _display_metric_value(key, subvalue),
+                            ]
+                        )
             elif value is not None:
-                rows.append([category, key.replace("_", " ").title(), value])
+                rows.append(
+                    [
+                        category,
+                        key.replace("_", " ").title(),
+                        _display_metric_value(key, value),
+                    ]
+                )
     scoring_mode = scorecard.get("scoring_mode") or (
         scorecard.get("text_metrics", {}).get("scoring_mode")
     )

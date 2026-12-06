@@ -65,11 +65,25 @@ class Settings:
             "PRACTICE_FALLBACK_PATH",
             str(BASE_DIR / "data" / "practice_scorecard_fallback.json"),
         )
-        # "base" balances quality and RAM on 512MB; allow "tiny" for tighter limits.
+        # "base" balances quality and RAM on 512MB; allow "tiny"/"small" when
+        # the host has more headroom. Larger models reduce proper-noun errors.
         whisper = os.getenv("WHISPER_MODEL", "base").strip().lower()
-        self.whisper_model: str = "tiny" if whisper == "tiny" else "base"
+        self.whisper_model: str = (
+            whisper if whisper in ("tiny", "base", "small") else "base"
+        )
         # Empty WHISPER_LANG => auto-detect the spoken language.
         self.whisper_lang: str = os.getenv("WHISPER_LANG", "").strip()
+        # A domain prompt sharply reduces phonetic errors on proper nouns and
+        # compound terms without adding noticeable latency.
+        self.whisper_initial_prompt: str = os.getenv(
+            "WHISPER_INITIAL_PROMPT",
+            "This is a professional job interview or video resume discussing "
+            "university education, finance, varsity sports, skills, internships, "
+            "and career goals.",
+        ).strip()
+        self.whisper_beam_size: int = max(
+            1, int(os.getenv("WHISPER_BEAM_SIZE", "5"))
+        )
         self.max_upload_mb: int = int(os.getenv("MAX_UPLOAD_MB", "50"))
         self.max_upload_bytes: int = self.max_upload_mb * 1024 * 1024
         self.max_input_chars: int = int(os.getenv("MAX_INPUT_CHARS", "20000"))

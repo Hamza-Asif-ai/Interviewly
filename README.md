@@ -167,8 +167,10 @@ Model names were checked against Google's official Models page. On Render, updat
 ### Speech (`app/services/transcription.py`, `audio_analysis.py`)
 | Setting | Default | Why |
 |---|---|---|
-| `WHISPER_MODEL` | `small` | Local Whisper model size — `base` for speed, `medium` for accuracy |
+| `WHISPER_MODEL` | `base` | Local Whisper model size — `tiny`/`base`/`small`; larger models reduce proper-noun errors at higher CPU/RAM cost |
 | `WHISPER_LANG` | (auto) | Default Whisper language (`en`/`ur`); per-request UI/API selection overrides it |
+| `WHISPER_INITIAL_PROMPT` | interview vocabulary prompt | Domain prompt that biases decoding toward education, finance, sports, and career terms without changing the audio |
+| `WHISPER_BEAM_SIZE` | `5` | Local decoding beam width; higher values can improve accuracy at extra CPU time |
 | `WHISPER_API_ENABLED` | `false` | When `true`, skips the local model and uses the Whisper API directly |
 | Translation | automatic | Non-English transcripts get a faithful English translation for LLM review; all metrics use the original transcript |
 | VAD threshold | 30th-percentile RMS × 0.6 | Separates voiced speech from silence without a video-dependent noise floor |
