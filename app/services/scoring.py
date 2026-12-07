@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .llm import extract_faithful_json, parallel_chat_completions
 from ..config import settings
@@ -33,8 +33,8 @@ RULES:
 - NEVER praise and criticise the same metric. A metric listed under STRENGTH
   METRICS must never appear in weaknesses, and a metric listed under WEAKNESS
   METRICS must never appear in strengths.
-- Compare Effective WPM against the 130-160 WPM conversational target and
-  Articulation WPM against its own 160-210 WPM active-speech range.
+- Compare Effective WPM against the {effective_wpm_range} conversational target
+  and Articulation WPM against its own {articulation_wpm_range} active-speech range.
 - Tie every weakness to at least one concrete metric value. Be kind but honest."""
 
 SCORE_TIPS_PROMPT = """You are an elite interview coach. A candidate practised an
@@ -56,9 +56,10 @@ RULES:
 - NEVER tell the candidate to change a STRENGTH METRIC, and never mention the
   same metric as both a strength and an improvement area.
 - Apply the correct WPM target to each metric: compare Effective WPM against the
-  130-160 WPM conversational target, but compare Articulation WPM against its own
-  160-210 WPM active-speech range. Never ask a candidate to lower Articulation WPM
-  into the 130-160 conversational target.
+  {effective_wpm_range} conversational target, but compare Articulation WPM
+  against its own {articulation_wpm_range} active-speech range. Never ask a
+  candidate to lower Articulation WPM into the {effective_wpm_range}
+  conversational target.
 - Do not invent metrics that are not listed above. Be kind but honest."""
 
 
@@ -84,11 +85,73 @@ _FACT_WEAKNESS_ORDER = [
     "eye_contact", "posture", "head_movement",
 ]
 
-# Conversational pace is measured over the whole answer (including pauses),
-# while articulation is measured over active speech only. They therefore have
-# different realistic targets and must never be judged against each other.
-EFFECTIVE_WPM_RANGE = (130.0, 160.0)
-ARTICULATION_WPM_RANGE = (160.0, 210.0)
+# --------------------------------------------------------------------------- #
+#  Single source of truth for every optimal metric range.
+# --------------------------------------------------------------------------- #
+# Both the threshold checks (_metric_status) and every user-facing feedback
+# string MUST read these bounds. Ratio metrics stay in their native decimal
+# scale here (e.g. pause_ratio 0.08-0.35, never 8-35); conversion to a display
+# unit happens only in _range_text / the value formatter.
+OPTIMAL_RANGES: Dict[str, Tuple[float, float]] = {
+    "effective_wpm": (130.0, 160.0),
+    "articulation_wpm": (160.0, 210.0),
+    "filler_words_per_minute": (0.0, 4.0),
+    "pause_ratio": (0.08, 0.35),
+    "pauses_per_minute": (1.0, 15.0),
+    "clarity_score": (6.5, 10.0),
+    "pitch_std_hz": (15.0, 100.0),
+    "star_score": (6.5, 10.0),
+    "relevance_score": (6.5, 10.0),
+    "conciseness_score": (6.0, 10.0),
+    "eye_contact_percent": (60.0, 100.0),
+    "posture_stability_score": (6.5, 10.0),
+    "head_movement_score": (6.5, 10.0),
+    "face_detection_percent": (80.0, 100.0),
+}
+
+# Display scaling per metric: (multiplier, decimal places, unit suffix).
+_RANGE_FORMATS: Dict[str, Tuple[float, int, str]] = {
+    "effective_wpm": (1.0, 0, " WPM"),
+    "articulation_wpm": (1.0, 0, " WPM"),
+    "filler_words_per_minute": (1.0, 0, " per minute"),
+    "pause_ratio": (100.0, 0, "%"),
+    "pauses_per_minute": (1.0, 0, " per minute"),
+    "clarity_score": (1.0, 1, "/10"),
+    "pitch_std_hz": (1.0, 0, " Hz"),
+    "star_score": (1.0, 1, "/10"),
+    "relevance_score": (1.0, 1, "/10"),
+    "conciseness_score": (1.0, 1, "/10"),
+    "eye_contact_percent": (1.0, 0, "%"),
+    "posture_stability_score": (1.0, 1, "/10"),
+    "head_movement_score": (1.0, 1, "/10"),
+    "face_detection_percent": (1.0, 0, "%"),
+}
+
+# Backwards-compatible aliases; the code below always reads OPTIMAL_RANGES so a
+# single edit to the dictionary updates every check and message together.
+EFFECTIVE_WPM_RANGE = OPTIMAL_RANGES["effective_wpm"]
+ARTICULATION_WPM_RANGE = OPTIMAL_RANGES["articulation_wpm"]
+
+
+def _range_text(metric_id: str) -> str:
+    """Render a metric's optimal range in its display unit from OPTIMAL_RANGES."""
+    low, high = OPTIMAL_RANGES[metric_id]
+    scale, digits, unit = _RANGE_FORMATS[metric_id]
+    return f"{low * scale:.{digits}f}-{high * scale:.{digits}f}{unit}"
+
+
+def _metric_status(metric_id: str, value: float) -> str:
+    """Classify a metric against its configured optimal range."""
+    low, high = OPTIMAL_RANGES[metric_id]
+    return _status(value, low, high)
+
+
+def _prompt_range_values() -> Dict[str, str]:
+    """Ranges injected into the LLM prompts so they match the threshold checks."""
+    return {
+        "effective_wpm_range": _range_text("effective_wpm"),
+        "articulation_wpm_range": _range_text("articulation_wpm"),
+    }
 
 _CONTENT_WEIGHTS = {
     "behavioral": {"star": 0.40, "relevance": 0.35, "conciseness": 0.25},
@@ -265,18 +328,21 @@ def _pause_score(
     signals are ``pause_ratio`` and ``pauses_per_minute`` so a 30-second answer
     and a 3-minute answer are not penalised differently for the same pacing.
     """
-    if 0.08 <= pause_ratio <= 0.30:
+    pause_low, pause_high = OPTIMAL_RANGES["pause_ratio"]
+    if pause_low <= pause_ratio <= pause_high:
         score = 10.0
-    elif pause_ratio < 0.08:
-        score = _clamp(10.0 - ((0.08 - pause_ratio) / 0.08) * 5.0)
+    elif pause_ratio < pause_low:
+        score = _clamp(10.0 - ((pause_low - pause_ratio) / pause_low) * 5.0)
     else:
-        score = _clamp(10.0 - ((pause_ratio - 0.30) / 0.20) * 8.0)
+        score = _clamp(10.0 - ((pause_ratio - pause_high) / 0.20) * 8.0)
 
     if pauses_per_minute is not None:
-        # 1-8 deliberate pauses per minute is natural; beyond ~15/min is choppy.
-        if pauses_per_minute > 15.0:
-            score -= min((pauses_per_minute - 15.0) * 0.15, 3.0)
-        elif pauses_per_minute < 0.5 and pause_ratio > 0.35:
+        ppr_low, ppr_high = OPTIMAL_RANGES["pauses_per_minute"]
+        # Too many pauses per minute reads as choppy; too few combined with a
+        # high silence ratio means unnaturally long gaps.
+        if pauses_per_minute > ppr_high:
+            score -= min((pauses_per_minute - ppr_high) * 0.15, 3.0)
+        elif pauses_per_minute < ppr_low and pause_ratio > pause_high:
             score -= 0.5
     elif pause_count > 30:
         score -= min((pause_count - 30) * 0.1, 2.0)
@@ -526,11 +592,10 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
         has_articulation = False
 
     if has_effective:
-        low, high = EFFECTIVE_WPM_RANGE
-        state = _status(effective_wpm, low, high)
-        value_text = (
-            f"{_fmt(effective_wpm)} WPM (target {low:.0f}-{high:.0f})"
-        )
+        high = OPTIMAL_RANGES["effective_wpm"][1]
+        effective_range = _range_text("effective_wpm")
+        state = _metric_status("effective_wpm", effective_wpm)
+        value_text = f"{_fmt(effective_wpm)} WPM (target {effective_range})"
         if state == "strength":
             add(
                 "speaking_rate",
@@ -539,7 +604,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 state,
                 strength=(
                     f"You delivered {word_count} words at an effective pace of "
-                    f"{_fmt(effective_wpm)} WPM, within the 130-160 WPM "
+                    f"{_fmt(effective_wpm)} WPM, within the {effective_range} "
                     "conversational target."
                 ),
             )
@@ -547,20 +612,20 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
             if effective_wpm > high:
                 tip = (
                     "Slow down the overall pace and add brief pauses so your "
-                    "effective rate stays within 130-160 WPM."
+                    f"effective rate stays within {effective_range}."
                 )
                 weakness = (
                     f"Your effective pace was {_fmt(effective_wpm)} WPM, above "
-                    "the 130-160 WPM conversational target."
+                    f"the {effective_range} conversational target."
                 )
             else:
                 tip = (
-                    "Aim for the 130-160 WPM conversational target by grouping "
-                    "ideas into short, complete sentences."
+                    f"Aim for the {effective_range} conversational target by "
+                    "grouping ideas into short, complete sentences."
                 )
                 weakness = (
                     f"Your effective pace was {_fmt(effective_wpm)} WPM, below "
-                    "the 130-160 WPM conversational target."
+                    f"the {effective_range} conversational target."
                 )
             add(
                 "speaking_rate",
@@ -572,10 +637,11 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
             )
 
     if has_articulation:
-        low, high = ARTICULATION_WPM_RANGE
-        state = _status(articulation_wpm, low, high)
+        high = OPTIMAL_RANGES["articulation_wpm"][1]
+        articulation_range = _range_text("articulation_wpm")
+        state = _metric_status("articulation_wpm", articulation_wpm)
         value_text = (
-            f"{_fmt(articulation_wpm)} WPM (target {low:.0f}-{high:.0f})"
+            f"{_fmt(articulation_wpm)} WPM (target {articulation_range})"
         )
         if state == "strength":
             add(
@@ -585,27 +651,28 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 state,
                 strength=(
                     f"Your articulation rate of {_fmt(articulation_wpm)} WPM "
-                    "fits the 160-210 WPM active-speech range."
+                    f"fits the {articulation_range} active-speech range."
                 ),
             )
         else:
             if articulation_wpm > high:
                 tip = (
-                    "Slow down your active speech toward the 160-210 WPM range "
-                    "by pausing at phrase boundaries instead of rushing."
+                    "Slow down your active speech toward the "
+                    f"{articulation_range} range by pausing at phrase "
+                    "boundaries instead of rushing."
                 )
                 weakness = (
                     f"Your articulation rate was {_fmt(articulation_wpm)} WPM, "
-                    "above the 160-210 WPM active-speech target."
+                    f"above the {articulation_range} active-speech target."
                 )
             else:
                 tip = (
-                    "Aim for 160-210 WPM during active speech by linking words "
-                    "smoothly and reducing long hesitations."
+                    f"Aim for {articulation_range} during active speech by "
+                    "linking words smoothly and reducing long hesitations."
                 )
                 weakness = (
                     f"Your articulation rate was {_fmt(articulation_wpm)} WPM, "
-                    "below the 160-210 WPM active-speech target."
+                    f"below the {articulation_range} active-speech target."
                 )
             add(
                 "articulation_wpm",
@@ -627,7 +694,8 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
 
     filler_count = _as_count(text.get("filler_word_count"))
     filler_fpm = _number(text.get("filler_words_per_minute"))
-    filler_state = _status(filler_fpm, 0.0, 4.0)
+    filler_range = _range_text("filler_words_per_minute")
+    filler_state = _metric_status("filler_words_per_minute", filler_fpm)
     if filler_state == "strength":
         add(
             "filler",
@@ -636,7 +704,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
             filler_state,
             strength=(
                 f"Only {filler_count} filler words were detected "
-                f"({_fmt(filler_fpm)} per minute)."
+                f"({_fmt(filler_fpm)} per minute), within the {filler_range} target."
             ),
         )
     else:
@@ -647,7 +715,8 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
             filler_state,
             weakness=(
                 f"{filler_count} filler words were detected "
-                f"({_fmt(filler_fpm)} per minute), above the 4-per-minute target."
+                f"({_fmt(filler_fpm)} per minute), outside the {filler_range} "
+                "target."
             ),
             tip=(
                 "Replace fillers with a brief silent beat, then re-check the "
@@ -660,14 +729,23 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
         pause_count = _as_count(speech.get("pause_count"))
         raw_ppr = speech.get("pauses_per_minute")
         ppr = _number(raw_ppr) if raw_ppr is not None else None
-        pause_state = _status(pause_ratio, 0.08, 0.35)
-        if ppr is not None and ppr > 15.0:
-            pause_state = "weakness"
-        value_text = f"{_fmt(pause_ratio * 100, 0)}% ({pause_count})"
+        ratio_state = _metric_status("pause_ratio", pause_ratio)
+        ppr_state = (
+            _metric_status("pauses_per_minute", ppr)
+            if ppr is not None
+            else "strength"
+        )
+        pause_state = (
+            "strength"
+            if ratio_state == "strength" and ppr_state == "strength"
+            else "weakness"
+        )
+        pause_range = _range_text("pause_ratio")
+        ppr_range = _range_text("pauses_per_minute")
+        pause_pct = _fmt(pause_ratio * 100, 0)
+        value_text = f"{pause_pct}% ({pause_count})"
         if ppr is not None:
-            value_text = (
-                f"{_fmt(pause_ratio * 100, 0)}% ({pause_count}, {_fmt(ppr)}/min)"
-            )
+            value_text = f"{pause_pct}% ({pause_count}, {_fmt(ppr)}/min)"
         if pause_state == "strength":
             add(
                 "pause",
@@ -676,29 +754,57 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 pause_state,
                 strength=(
                     f"Pauses were well controlled: {pause_count} deliberate "
-                    f"pauses covering {_fmt(pause_ratio * 100, 0)}% of the answer."
+                    f"pauses covering {pause_pct}% of the answer, within the "
+                    f"{pause_range} comfort zone."
                 ),
             )
         else:
+            reasons: List[str] = []
+            if ratio_state == "weakness":
+                ratio_low = OPTIMAL_RANGES["pause_ratio"][0]
+                if pause_ratio < ratio_low:
+                    reasons.append(
+                        f"pauses covered only {pause_pct}% of the answer, below "
+                        f"the {pause_range} comfort zone"
+                    )
+                else:
+                    reasons.append(
+                        f"pauses covered {pause_pct}% of the answer, above the "
+                        f"{pause_range} comfort zone"
+                    )
+            if ppr_state == "weakness" and ppr is not None:
+                ppr_low = OPTIMAL_RANGES["pauses_per_minute"][0]
+                if ppr < ppr_low:
+                    reasons.append(
+                        f"only {_fmt(ppr)} pauses per minute, below the "
+                        f"{ppr_range} range"
+                    )
+                else:
+                    reasons.append(
+                        f"{_fmt(ppr)} pauses per minute, above the {ppr_range} "
+                        "range (choppy pacing)"
+                    )
             add(
                 "pause",
                 "Pauses",
                 value_text,
                 pause_state,
                 weakness=(
-                    f"Pauses covered {_fmt(pause_ratio * 100, 0)}% of the answer, "
-                    "outside the 8-35% comfort zone."
+                    "Pauses were not optimally paced: "
+                    + "; ".join(reasons)
+                    + "."
                 ),
                 tip=(
-                    "Use short, deliberate pauses at sentence boundaries instead "
-                    "of long gaps or rushed clusters; aim for a steady pauses-per-"
-                    "minute rate rather than counting raw pauses."
+                    "Use short, deliberate pauses at sentence boundaries so "
+                    f"pauses cover {pause_range} of the answer at roughly "
+                    f"{ppr_range}, instead of long gaps or rushed clusters."
                 ),
             )
 
     if "clarity_score" in speech:
         clarity = _number(speech.get("clarity_score"))
-        clarity_state = _status(clarity, 6.5, 10.0)
+        clarity_range = _range_text("clarity_score")
+        clarity_state = _metric_status("clarity_score", clarity)
         if clarity_state == "strength":
             add(
                 "clarity",
@@ -707,7 +813,8 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 clarity_state,
                 strength=(
                     f"Your delivery was clear and easy to follow "
-                    f"(clarity {_fmt(clarity)}/10)."
+                    f"(clarity {_fmt(clarity)}/10, within the {clarity_range} "
+                    "target)."
                 ),
             )
         else:
@@ -717,8 +824,9 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 f"{_fmt(clarity)}/10",
                 clarity_state,
                 weakness=(
-                    f"Clarity scored {_fmt(clarity)}/10; some words and sentence "
-                    "endings were hard to follow."
+                    f"Clarity scored {_fmt(clarity)}/10, outside the "
+                    f"{clarity_range} target; some words and sentence endings "
+                    "were hard to follow."
                 ),
                 tip=(
                     "Finish each sentence fully and practise the answer aloud to "
@@ -728,7 +836,8 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
 
     if "pitch_std_hz" in speech:
         pitch_std = _number(speech.get("pitch_std_hz"))
-        pitch_state = _status(pitch_std, 15.0, 100.0)
+        pitch_range = _range_text("pitch_std_hz")
+        pitch_state = _metric_status("pitch_std_hz", pitch_std)
         if pitch_state == "strength":
             add(
                 "pitch",
@@ -736,7 +845,8 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 f"{_fmt(pitch_std)} Hz",
                 pitch_state,
                 strength=(
-                    f"Good vocal variety (pitch variation {_fmt(pitch_std)} Hz)."
+                    f"Good vocal variety (pitch variation {_fmt(pitch_std)} Hz, "
+                    f"within the {pitch_range} range)."
                 ),
             )
         else:
@@ -747,7 +857,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 pitch_state,
                 weakness=(
                     f"Pitch variation was {_fmt(pitch_std)} Hz, outside the "
-                    "15-100 Hz range that keeps speech expressive."
+                    f"{pitch_range} range that keeps speech expressive."
                 ),
                 tip=(
                     "Vary your intonation on key words so the answer does not "
@@ -758,7 +868,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
     star = text.get("star_score")
     if star is not None:
         star_value = _number(star)
-        star_state = _status(star_value, 6.5, 10.0)
+        star_state = _metric_status("star_score", star_value)
         if question_type == "introduction":
             label = "Pitch structure"
             strength = (
@@ -822,7 +932,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
     relevance = text.get("relevance_score")
     if relevance is not None:
         relevance_value = _number(relevance)
-        relevance_state = _status(relevance_value, 6.5, 10.0)
+        relevance_state = _metric_status("relevance_score", relevance_value)
         if question_type == "introduction":
             strength = (
                 "The pitch was well targeted to the role and your background "
@@ -856,7 +966,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
     conciseness = text.get("conciseness_score")
     if conciseness is not None:
         conciseness_value = _number(conciseness)
-        conciseness_state = _status(conciseness_value, 6.0, 10.0)
+        conciseness_state = _metric_status("conciseness_score", conciseness_value)
         if conciseness_state == "strength":
             add(
                 "conciseness",
@@ -886,7 +996,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
 
     if has_visual and "eye_contact_percent" in visual:
         eye_contact = _number(visual.get("eye_contact_percent"))
-        eye_state = _status(eye_contact, 60.0, 100.0)
+        eye_state = _metric_status("eye_contact_percent", eye_contact)
         if eye_state == "strength":
             add(
                 "eye_contact",
@@ -916,7 +1026,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
 
     if has_visual and "posture_stability_score" in visual:
         posture = _number(visual.get("posture_stability_score"))
-        posture_state = _status(posture, 6.5, 10.0)
+        posture_state = _metric_status("posture_stability_score", posture)
         if posture_state == "strength":
             add(
                 "posture",
@@ -937,7 +1047,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
 
     if has_visual and "head_movement_score" in visual:
         head = _number(visual.get("head_movement_score"))
-        head_state = _status(head, 6.5, 10.0)
+        head_state = _metric_status("head_movement_score", head)
         if head_state == "strength":
             add(
                 "head_movement",
@@ -958,7 +1068,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
 
     if has_visual and "face_detection_percent" in visual:
         face = _number(visual.get("face_detection_percent"))
-        face_state = _status(face, 80.0, 100.0)
+        face_state = _metric_status("face_detection_percent", face)
         if face_state == "strength":
             add(
                 "face_detection",
@@ -1129,6 +1239,7 @@ async def analyze_report_with_llm(scorecard: Dict[str, Any]) -> Dict[str, Any]:
                     question_type=question_type,
                     strength_metrics=strength_metrics,
                     weakness_metrics=weakness_metrics,
+                    **_prompt_range_values(),
                 ),
             },
         ]
@@ -1140,6 +1251,7 @@ async def analyze_report_with_llm(scorecard: Dict[str, Any]) -> Dict[str, Any]:
                     question_type=question_type,
                     strength_metrics=strength_metrics,
                     weakness_metrics=weakness_metrics,
+                    **_prompt_range_values(),
                 ),
             },
         ]
