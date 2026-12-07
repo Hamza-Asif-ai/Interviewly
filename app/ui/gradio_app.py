@@ -19,6 +19,12 @@ from ..database import SessionLocal
 from ..limits import analysis_slots
 from ..models import AnalysisReport, PracticeVideo, Session as DBSession
 from ..models import PrepGuide
+from ..schemas import (
+    SPEECH_LEGACY_ALIASES,
+    SPEECH_METRIC_SPEC,
+    TEXT_METRIC_SPEC,
+    VISUAL_METRIC_SPEC,
+)
 from ..services import (
     analyze_audio,
     analyze_report_with_llm,
@@ -305,75 +311,129 @@ def _generate_prep_handler(
 # --------------------------------------------------------------------------- #
 #  PRACTICE TAB
 # --------------------------------------------------------------------------- #
-_COUNT_METRIC_KEYS = {
-    "filler_word_count",
-    "filler_word_counts",
-    "word_count",
-    "pause_count",
-    "face_frames",
-    "frames_analyzed",
-}
 _FILLER_METRIC_KEYS = {
     "filler_word_count",
     "filler_word_counts",
     "filler_words_per_minute",
 }
+# Legacy columns that must never be rendered as their own rows (their values
+# are shown under the canonical Effective/Articulation WPM labels).
+_GLOBAL_SKIP_KEYS = {"words_per_minute", "speaking_rate_wpm"}
+# Canonical -> legacy fallback so old reports still populate the canonical row.
+_CANONICAL_FALLBACKS = {
+    canonical: alias for alias, canonical in SPEECH_LEGACY_ALIASES.items()
+}
 
 
-def _display_metric_value(key: str, value: Any) -> Any:
-    """Render counts as integers so leaked ratios never show as decimals."""
-    if key in _COUNT_METRIC_KEYS:
+def _cast_metric(kind: str, value: Any) -> Any:
+    """Cast a metric to its declared type; never raises on bad data."""
+    if kind == "int":
         try:
             return int(round(float(value)))
         except (TypeError, ValueError):
             return value
+    if kind == "float":
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return value
+    if kind == "bool":
+        return bool(value)
+    if kind == "str":
+        return str(value)
     return value
 
 
+def _append_metric_group(
+    rows: List[List[Any]],
+    category: str,
+    metrics: Dict[str, Any],
+    spec: List[tuple],
+) -> None:
+    """Render one metric category from an ordered, typed spec.
+
+    The category is fixed by the caller, so a metric can never drift under the
+    wrong heading, and each key is emitted at most once.
+    """
+    rendered: set[str] = set()
+    for key, label, kind in spec:
+        value = metrics.get(key)
+        source_key = key
+        if value is None and category == "Speech":
+            fallback = _CANONICAL_FALLBACKS.get(key)
+            if fallback is not None and metrics.get(fallback) is not None:
+                value = metrics.get(fallback)
+                source_key = fallback
+        if value is None:
+            continue
+        rendered.add(key)
+        rendered.add(source_key)
+        if kind == "dict" and isinstance(value, dict):
+            for subkey, subvalue in value.items():
+                if subvalue is None:
+                    continue
+                sublabel = f"{label}: {subkey.replace('_', ' ').title()}"
+                rows.append([category, sublabel, _cast_metric("int", subvalue)])
+            continue
+        rows.append([category, label, _cast_metric(kind, value)])
+
+    # Forward-compatibility: render any extra metrics not covered by the spec,
+    # still under their true category and still only once.
+    for key, value in metrics.items():
+        if key in rendered or key in _GLOBAL_SKIP_KEYS or value is None:
+            continue
+        if category != "Text" and key in _FILLER_METRIC_KEYS:
+            continue
+        if isinstance(value, dict):
+            for subkey, subvalue in value.items():
+                if subvalue is None:
+                    continue
+                sublabel = f"{key.replace('_', ' ').title()}: {subkey.replace('_', ' ').title()}"
+                rows.append([category, sublabel, _cast_metric("int", subvalue)])
+        else:
+            rows.append(
+                [category, key.replace("_", " ").title(), value]
+            )
+
+
 def _metrics_table(scorecard: Dict[str, Any]) -> List[List[Any]]:
-    """Flatten metrics into a rows table for display."""
+    """Flatten metrics into a schema-typed rows table for display."""
     rows: List[List[Any]] = []
-    groups: Dict[str, Dict[str, Any]] = {
-        "Text": scorecard.get("text_metrics", {}),
-        "Speech": scorecard.get("speech_metrics", {}),
-        "Visual": scorecard.get("visual_metrics", {}),
-    }
-    for category, metrics in groups.items():
-        for key, value in metrics.items():
-            if category != "Text" and key in _FILLER_METRIC_KEYS:
-                continue
-            if isinstance(value, dict):
-                for subkey, subvalue in value.items():
-                    if subvalue is not None:
-                        label = f"{key.replace('_', ' ').title()}: {subkey.replace('_', ' ').title()}"
-                        rows.append(
-                            [
-                                category,
-                                label,
-                                _display_metric_value(key, subvalue),
-                            ]
-                        )
-            elif value is not None:
-                rows.append(
-                    [
-                        category,
-                        key.replace("_", " ").title(),
-                        _display_metric_value(key, value),
-                    ]
-                )
-    scoring_mode = scorecard.get("scoring_mode") or (
-        scorecard.get("text_metrics", {}).get("scoring_mode")
+    _append_metric_group(
+        rows, "Text", scorecard.get("text_metrics") or {}, TEXT_METRIC_SPEC
     )
+    _append_metric_group(
+        rows, "Speech", scorecard.get("speech_metrics") or {}, SPEECH_METRIC_SPEC
+    )
+    _append_metric_group(
+        rows, "Visual", scorecard.get("visual_metrics") or {}, VISUAL_METRIC_SPEC
+    )
+
+    scoring_mode = scorecard.get("scoring_mode") or (
+        scorecard.get("text_metrics") or {}
+    ).get("scoring_mode")
     if scoring_mode:
         rows.append(["Score", "Scoring Mode", scoring_mode])
+
+    weights = scorecard.get("weights") or {}
+    if weights:
+        parts = [
+            f"{name.title()} {round(float(weight) * 100)}%"
+            for name, weight in weights.items()
+            if float(weight) > 0
+        ]
+        if parts:
+            rows.append(["Score", "Modality Weights", " / ".join(parts)])
+
     for label, key in (
         ("Content", "content_score"),
         ("Speech", "speech_score"),
         ("Visual", "visual_score"),
         ("Overall", "overall_score"),
     ):
+        value = scorecard.get(key)
         rows.append(
-            ["Score", label, scorecard.get(key) if scorecard.get(key) is not None else "Not available"]
+            ["Score", label, value if value is not None else "Not available"]
         )
     return rows
 
@@ -411,6 +471,16 @@ def _render_practice(
     review_md += "\n\n## Improvement Tips\n" + "\n".join(
         f"- {t}" for t in review.get("improvement_tips", [])
     )
+
+    if visual_score is None:
+        weights = scorecard.get("weights") or {"content": 0.55, "speech": 0.45}
+        content_pct = round(float(weights.get("content", 0.55)) * 100)
+        speech_pct = round(float(weights.get("speech", 0.45)) * 100)
+        review_md += (
+            "\n\n> **Visual analysis unavailable** (no usable face frames): the "
+            f"Overall Score was re-normalised to {content_pct}% Content / "
+            f"{speech_pct}% Speech instead of penalising a missing Visual score."
+        )
 
     direction = (
         "rtl" if any("\u0600" <= ch <= "\u06ff" for ch in transcript) else "ltr"
@@ -483,7 +553,12 @@ def _analyze_practice_handler(
                 scoring_text=transcription.display_text,
             )
         )
-        speech_metrics = analyze_audio(audio_path, word_count)
+        speech_metrics = analyze_audio(
+            audio_path,
+            word_count,
+            duration_seconds=duration,
+            asr_confidence=transcription.confidence,
+        )
         visual_metrics = analyze_video(video_path)
         scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
         review = _run(analyze_report_with_llm(scorecard))

@@ -164,8 +164,17 @@ async def upload_practice_video(
                 ),
             )
 
+        analysis_kwargs = {}
+        if transcription.confidence:
+            analysis_kwargs["asr_confidence"] = transcription.confidence
         text_metrics, speech_metrics, visual_metrics = await _run_analysis(
-            display_text, transcript, audio_path, video_path, duration, question_prompt
+            display_text,
+            transcript,
+            audio_path,
+            video_path,
+            duration,
+            question_prompt,
+            **analysis_kwargs,
         )
         scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
         review = await await_with_timeout(
@@ -268,6 +277,7 @@ async def _run_analysis(
     video_path: str,
     duration: float,
     question_prompt: str,
+    asr_confidence: float = 0.0,
 ):
     """Run text, audio and video analysis concurrently, each strictly bounded."""
     text_task = await_with_timeout(
@@ -280,7 +290,13 @@ async def _run_analysis(
     )
     word_count = len(transcript.split())
     audio_task = await_with_timeout(
-        run_in_threadpool(analyze_audio, audio_path, word_count),
+        run_in_threadpool(
+            analyze_audio,
+            audio_path,
+            word_count,
+            duration_seconds=duration,
+            asr_confidence=asr_confidence,
+        ),
         label="Audio analysis",
     )
     video_task = await_with_timeout(

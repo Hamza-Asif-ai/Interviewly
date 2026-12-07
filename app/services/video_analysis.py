@@ -13,7 +13,14 @@ from .timing import StepTimeoutError, step_budget
 
 logger = logging.getLogger(__name__)
 
-MAX_SAMPLE_FPS = 1.0
+# Dynamic sampling bounds. Short clips are sampled at ~2 FPS for detail while
+# long clips are progressively down-sampled so both get consistent analysis
+# without exceeding the per-step timeout.
+MIN_SAMPLE_FPS = 0.5
+MAX_SAMPLE_FPS = 2.0
+MIN_FRAMES = 8
+MAX_FRAMES = 240
+
 MAX_FRAME_WIDTH = 320
 MAX_FRAME_HEIGHT = 240
 
@@ -42,8 +49,16 @@ _FACE_3D = {
     _LEFT_MOUTH: (20.0, 20.0, 30.0),
 }
 
-EYE_CONTACT_YAW_CONE = 25.0  # degrees
-EYE_CONTACT_PITCH_CONE = 20.0  # degrees
+# Realistic webcam tolerances: a laptop camera sits slightly below eye level and
+# candidates naturally nod/turn a little while thinking. A 45-degree turn is
+# still clearly "looking away".
+EYE_CONTACT_YAW_CONE = 30.0  # degrees
+EYE_CONTACT_PITCH_CONE = 22.0  # degrees
+
+# Natural conversational movement (yaw/shoulder jitter below these values) is
+# not penalised; only fidgeting beyond them is.
+HEAD_YAW_TOLERANCE_DEG = 4.0
+SHOULDER_TILT_TOLERANCE_DEG = 2.0
 
 
 def _is_eye_contact(yaw: float, pitch: float) -> bool:
@@ -64,6 +79,33 @@ def _resize_for_mediapipe(frame: Any) -> Any:
         return frame
     size = (max(1, int(width * scale)), max(1, int(height * scale)))
     return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+
+
+def _sampling_plan(
+    frame_count: int, fps: float
+) -> Tuple[int, float, int, float]:
+    """Return (target_frames, target_fps, frame_step, duration_seconds).
+
+    The target sampling rate scales down with duration (2 FPS for short clips,
+    tapering to 0.5 FPS for very long ones) and the total number of frames is
+    bounded so a 20-minute video cannot time out.
+    """
+    if frame_count > 0 and fps > 0:
+        duration = frame_count / fps
+        if duration <= 30:
+            target_fps = MAX_SAMPLE_FPS
+        elif duration <= 120:
+            target_fps = 1.5
+        elif duration <= 300:
+            target_fps = 1.0
+        else:
+            target_fps = MIN_SAMPLE_FPS
+        target_frames = int(round(duration * target_fps))
+        target_frames = max(MIN_FRAMES, min(MAX_FRAMES, target_frames))
+        frame_step = max(1, frame_count // max(target_frames, 1))
+        return target_frames, target_fps, frame_step, duration
+    # Unknown duration: sample roughly one frame per second and cap the total.
+    return MAX_FRAMES, 1.0, max(1, int(round(fps / 1.0))), 0.0
 
 
 def _pose_from_face_landmarks(
@@ -126,10 +168,25 @@ def _shoulder_tilt_degrees(landmarks: Any) -> Optional[float]:
     return math.degrees(math.atan(dy / dx))
 
 
+def _unavailable() -> Dict[str, Any]:
+    return {
+        "face_detection_percent": 0.0,
+        "eye_contact_percent": 0.0,
+        "posture_stability_score": 0.0,
+        "head_movement_score": 0.0,
+        "frames_analyzed": 0,
+        "face_frames": 0,
+        "sampled_fps": 0.0,
+        "duration_seconds": 0.0,
+        "analysis_available": False,
+    }
+
+
 def analyze_video(video_path: str) -> Dict[str, Any]:
     """Analyse a practice video and produce visual-performance metrics.
 
-    Samples one frame per second, then computes:
+    Sampling adapts to the video duration (~0.5-2 FPS, bounded total frames)
+    and thresholds are calibrated for realistic webcam framing:
         face_detection_percent  - % of sampled frames with a detected face
         eye_contact_percent     - % of face frames looking within the frontal cone
         posture_stability_score - 0-10 based on shoulder-tilt variance
@@ -145,8 +202,8 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
     budget = step_budget()
     deadline = start + budget
     logger.info(
-        "Starting MediaPipe video analysis (max %.0f fps, max %dx%d, hard timeout %.1fs)...",
-        MAX_SAMPLE_FPS,
+        "Starting MediaPipe video analysis (dynamic 0.5-2.0 fps, max %dx%d, "
+        "hard timeout %.1fs)...",
         MAX_FRAME_WIDTH,
         MAX_FRAME_HEIGHT,
         budget,
@@ -160,15 +217,7 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
     except ImportError as exc:
         logger.warning("OpenCV/MediaPipe unavailable (%s); skipping visual analysis.", exc)
         logger.info("MediaPipe analysis finished in %.2fs", time.time() - start)
-        return {
-            "face_detection_percent": 0.0,
-            "eye_contact_percent": 0.0,
-            "posture_stability_score": 0.0,
-            "head_movement_score": 0.0,
-            "frames_analyzed": 0,
-            "face_frames": 0,
-            "analysis_available": False,
-        }
+        return _unavailable()
 
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
@@ -183,6 +232,7 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
         logger.warning(
             "Video frame count is unknown (%d); sampling by timestamp.", frame_count
         )
+    target_frames, target_fps, frame_step, duration = _sampling_plan(frame_count, fps)
 
     face_frames = 0
     eye_contact_frames = 0
@@ -206,22 +256,13 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
         )
         capture.release()
         logger.info("MediaPipe analysis finished in %.2fs", time.time() - start)
-        return {
-            "face_detection_percent": 0.0,
-            "eye_contact_percent": 0.0,
-            "posture_stability_score": 0.0,
-            "head_movement_score": 0.0,
-            "frames_analyzed": 0,
-            "face_frames": 0,
-            "analysis_available": False,
-        }
+        return _unavailable()
 
     try:
-        frame_step = max(1, int(round(fps / MAX_SAMPLE_FPS)))
         index = 0
         samples = 0
         use_seek = True
-        while frame_count <= 0 or index < frame_count:
+        while samples < target_frames and (frame_count <= 0 or index < frame_count):
             if time.time() >= deadline:
                 raise StepTimeoutError(
                     f"MediaPipe video analysis exceeded the {budget:.0f}s hard timeout."
@@ -287,21 +328,28 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
 
     if shoulder_tilts:
         tilt_std = statistics.pstdev(shoulder_tilts)
-        posture_stability_score = round(max(0.0, min(10.0, 10 - 2 * tilt_std)), 2)
+        excess = max(0.0, tilt_std - SHOULDER_TILT_TOLERANCE_DEG)
+        posture_stability_score = round(max(0.0, min(10.0, 10 - 1.2 * excess)), 2)
     else:
         posture_stability_score = 0.0
 
     if yaws:
         yaw_std = statistics.pstdev(yaws)
-        head_movement_score = round(max(0.0, min(10.0, 10 - 1.5 * yaw_std)), 2)
+        excess = max(0.0, yaw_std - HEAD_YAW_TOLERANCE_DEG)
+        head_movement_score = round(max(0.0, min(10.0, 10 - 0.9 * excess)), 2)
     else:
         head_movement_score = 0.0
 
+    sampled_fps = (
+        round(frames_analyzed / duration, 2) if duration > 0 else round(target_fps, 2)
+    )
     logger.info(
-        "Video analysis: %d frames, face=%s%%, eye_contact=%s%%",
+        "Video analysis: %d/%d frames, face=%s%%, eye_contact=%s%%, ~%.2f fps",
         frames_analyzed,
+        target_frames,
         face_detection_percent,
         eye_contact_percent,
+        sampled_fps,
     )
     logger.info("MediaPipe analysis finished in %.2fs", time.time() - start)
     gc.collect()
@@ -312,5 +360,7 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
         "head_movement_score": head_movement_score,
         "frames_analyzed": frames_analyzed,
         "face_frames": face_frames,
+        "sampled_fps": sampled_fps,
+        "duration_seconds": round(duration, 2),
         "analysis_available": True,
     }

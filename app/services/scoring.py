@@ -57,7 +57,13 @@ RULES:
 
 
 MIN_FACE_FRAMES = 5
-MIN_FACE_DETECTION_PERCENT = 20.0
+MIN_FACE_DETECTION_PERCENT = 10.0
+
+# Dynamic modality weights. When visual analysis is unavailable the overall
+# score re-normalises across Content and Speech instead of being dragged down
+# by a meaningless zero.
+_MODALITY_WEIGHTS_WITH_VISUAL = {"content": 0.40, "speech": 0.30, "visual": 0.30}
+_MODALITY_WEIGHTS_NO_VISUAL = {"content": 0.55, "speech": 0.45, "visual": 0.0}
 
 _FILLER_KEYS = ("filler_word_count", "filler_word_counts", "filler_words_per_minute")
 
@@ -74,33 +80,46 @@ _FACT_WEAKNESS_ORDER = [
 
 _CONTENT_WEIGHTS = {
     "behavioral": {"star": 0.40, "relevance": 0.35, "conciseness": 0.25},
+    "situational": {"star": 0.40, "relevance": 0.35, "conciseness": 0.25},
+    "technical": {"star": 0.35, "relevance": 0.40, "conciseness": 0.25},
     "introduction": {"star": 0.30, "relevance": 0.40, "conciseness": 0.30},
+    "general_unstructured": {"star": 0.20, "relevance": 0.50, "conciseness": 0.30},
     "general": {"star": 0.20, "relevance": 0.50, "conciseness": 0.30},
 }
 
 _METRIC_PATTERNS = {
     "speaking_rate": re.compile(
         r"\b(?:wpm|words?\s+per\s+minute|speaking\s+rate|speaking\s+pace|"
-        r"pacing|brisk|slow\s+down|speed\s+up)\b",
+        r"articulation|effective\s+wpm|pacing|brisk|slow\s+down|speed\s+up)\b",
         re.IGNORECASE,
     ),
-    "filler": re.compile(r"\bfiller|\bum\b|\buh\b|\byou know\b", re.IGNORECASE),
-    "pause": re.compile(r"\bpaus(?:e|es|ing)\b|\bsilence\b", re.IGNORECASE),
+    "filler": re.compile(
+        r"\bfiller|\bum\b|\buh\b|\byou know\b|\bmatlab\b|\byaani\b|\bbasically\b",
+        re.IGNORECASE,
+    ),
+    "pause": re.compile(
+        r"\bpaus(?:e|es|ing)\b|\bsilence\b|\bpauses?\s+per\s+minute\b",
+        re.IGNORECASE,
+    ),
     "clarity": re.compile(
-        r"\bclarity\b|\bclear(?:ly)?\b|\bmumbl|\barticulat", re.IGNORECASE
+        r"\bclarity\b|\bunclear\b|\bmumbl|\benunciat|\bhard\s+to\s+follow\b",
+        re.IGNORECASE,
     ),
     "pitch": re.compile(
         r"\bpitch\b|\bmonoton|\bintonation\b|\bvocal variety\b", re.IGNORECASE
     ),
     "star": re.compile(
-        r"\bstar\b|\bsituation\b.*\btask\b|\baction\b.*\bresult\b|\bstructur",
+        r"\bstar\b|\bsituation\b.*\btask\b|\baction\b.*\bresult\b|\bstructur|"
+        r"\breasoning\b|\bcoheren|\blogical flow\b",
         re.IGNORECASE,
     ),
     "relevance": re.compile(
-        r"\brelevan|\bon[- ]topic\b|\bquestion\b", re.IGNORECASE
+        r"\brelevan|\bon[- ]topic\b|\boff[- ]topic\b|\bquestion\b|\btopic\b",
+        re.IGNORECASE,
     ),
     "conciseness": re.compile(
-        r"\bconcis|\brambl|\bverbos|\btoo long\b|\btoo short\b|\btime limit\b",
+        r"\bconcis|\brambl|\bverbos|\brepetit|\btoo long\b|\btoo short\b|"
+        r"\btime limit\b",
         re.IGNORECASE,
     ),
     "eye_contact": re.compile(r"\beye contact\b", re.IGNORECASE),
@@ -221,15 +240,31 @@ def _rate_score(wpm: float) -> float:
     return _clamp(10.0 - (120.0 - wpm) / 8.0)
 
 
-def _pause_score(pause_ratio: float, pause_count: int) -> float:
-    """Score pauses by ratio first; raw count only penalises extremes."""
+def _pause_score(
+    pause_ratio: float,
+    pause_count: int = 0,
+    pauses_per_minute: float | None = None,
+) -> float:
+    """Score pauses by ratio, normalised by duration when possible.
+
+    Raw ``pause_count`` is only a fallback for legacy reports; the primary
+    signals are ``pause_ratio`` and ``pauses_per_minute`` so a 30-second answer
+    and a 3-minute answer are not penalised differently for the same pacing.
+    """
     if 0.08 <= pause_ratio <= 0.30:
         score = 10.0
     elif pause_ratio < 0.08:
         score = _clamp(10.0 - ((0.08 - pause_ratio) / 0.08) * 5.0)
     else:
         score = _clamp(10.0 - ((pause_ratio - 0.30) / 0.20) * 8.0)
-    if pause_count > 30:
+
+    if pauses_per_minute is not None:
+        # 1-8 deliberate pauses per minute is natural; beyond ~15/min is choppy.
+        if pauses_per_minute > 15.0:
+            score -= min((pauses_per_minute - 15.0) * 0.15, 3.0)
+        elif pauses_per_minute < 0.5 and pause_ratio > 0.35:
+            score -= 0.5
+    elif pause_count > 30:
         score -= min((pause_count - 30) * 0.1, 2.0)
     return _clamp(score)
 
@@ -252,6 +287,39 @@ def _compute_visual_score(
     return round(_clamp(base * presence), 2)
 
 
+def _enrich_rate_metrics(
+    text_metrics: Dict[str, Any], speech_metrics: Dict[str, Any]
+) -> None:
+    """Expose canonical effective/articulation WPM aliases exactly once.
+
+    ``words_per_minute`` and ``speaking_rate_wpm`` are retained as legacy
+    names, but the canonical fields make the distinction explicit for both the
+    UI and the LLM so silence is never confused with slow articulation.
+    """
+    text_wpm = text_metrics.get("effective_wpm")
+    if text_wpm is None:
+        text_wpm = text_metrics.get("words_per_minute")
+    if text_wpm is not None:
+        text_metrics["effective_wpm"] = _number(text_wpm)
+
+    if speech_metrics.get("effective_wpm") is None:
+        speech_metrics["effective_wpm"] = _number(
+            speech_metrics.get("words_per_minute")
+        )
+    if speech_metrics.get("articulation_wpm") is None:
+        speech_metrics["articulation_wpm"] = _number(
+            speech_metrics.get("speaking_rate_wpm")
+        )
+
+    if "pauses_per_minute" not in speech_metrics:
+        duration = _number(speech_metrics.get("duration_seconds"))
+        pause_count = _as_count(speech_metrics.get("pause_count"))
+        if duration > 0:
+            speech_metrics["pauses_per_minute"] = round(
+                pause_count / max(duration / 60.0, 0.01), 2
+            )
+
+
 def build_scorecard(
     text_metrics: Dict[str, Any],
     speech_metrics: Dict[str, Any],
@@ -259,11 +327,16 @@ def build_scorecard(
 ) -> Dict[str, Any]:
     """Combine text/speech/visual metrics into a weighted scorecard.
 
-    Weights: Content 40%, Speech 30%, Visual 30%.
+    Weights are Content 40% / Speech 30% / Visual 30% when visual analysis is
+    available. If visual analysis is unavailable (no usable face frames or
+    face_detection_percent < 10%) the weights dynamically re-normalise to
+    Content 55% / Speech 45% so a meaningless zero never tanks the result.
     """
     text_metrics, speech_metrics = _normalize_filler_metrics(
         text_metrics, speech_metrics
     )
+    visual_metrics = dict(visual_metrics or {})
+    _enrich_rate_metrics(text_metrics, speech_metrics)
 
     # ---- Content (0-10); renormalise when a signal is genuinely unknown ----
     star = _number(text_metrics.get("star_score")) if text_metrics.get("star_score") is not None else None
@@ -281,22 +354,34 @@ def build_scorecard(
     content_score = round(_clamp(content_base - filler_penalty), 2)
 
     # ---- Speech (0-10) ----
-    # Clarity is the dominant signal; rate and pauses are secondary and only
-    # fall outside their comfort zones when they are genuinely problematic.
+    # Clarity is the dominant signal; rate and pauses are secondary. Pacing is
+    # judged on articulation WPM (active speaking time), never on effective WPM
+    # (which includes silence) so long pauses are penalised only once, by the
+    # pause score.
     clarity = (
         _number(speech_metrics.get("clarity_score"))
         if "clarity_score" in speech_metrics
         else 5.0
     )
-    effective_wpm = _number(speech_metrics.get("speaking_rate_wpm"))
-    overall_wpm = _number(speech_metrics.get("words_per_minute"))
-    # Prefer effective (voiced-time) WPM. Raw WPM over the whole clip is used
-    # only when voiced-time rate is unavailable, so silence does not inflate it.
-    rate_wpm = effective_wpm if effective_wpm > 0 else overall_wpm
+    articulation_wpm = _number(
+        speech_metrics.get("articulation_wpm")
+        if speech_metrics.get("articulation_wpm") is not None
+        else speech_metrics.get("speaking_rate_wpm")
+    )
+    effective_wpm = _number(
+        speech_metrics.get("effective_wpm")
+        if speech_metrics.get("effective_wpm") is not None
+        else speech_metrics.get("words_per_minute")
+    )
+    rate_wpm = articulation_wpm if articulation_wpm > 0 else effective_wpm
     pause_ratio = _number(speech_metrics.get("pause_ratio"), 0.25)
     pause_count = _as_count(speech_metrics.get("pause_count"))
+    pauses_per_minute = speech_metrics.get("pauses_per_minute")
+    pauses_per_minute = (
+        _number(pauses_per_minute) if pauses_per_minute is not None else None
+    )
     rate_score = _rate_score(rate_wpm)
-    pause_score = _pause_score(pause_ratio, pause_count)
+    pause_score = _pause_score(pause_ratio, pause_count, pauses_per_minute)
     speech_filler_penalty = min(filler_fpm / 15.0, 1.0)
     speech_score = round(
         _clamp(
@@ -309,24 +394,37 @@ def build_scorecard(
     )
 
     # ---- Visual (0-10); unavailable when face tracking had too little data ----
+    face_detection_percent = _number(visual_metrics.get("face_detection_percent"))
+    face_frames = int(
+        _number(visual_metrics.get("face_frames", visual_metrics.get("frames_analyzed", 0)))
+    )
     visual_score = _compute_visual_score(
-        _number(visual_metrics.get("face_detection_percent")),
+        face_detection_percent,
         _number(visual_metrics.get("eye_contact_percent")),
         _number(visual_metrics.get("posture_stability_score")),
         _number(visual_metrics.get("head_movement_score")),
-        int(
-            _number(
-                visual_metrics.get(
-                    "face_frames", visual_metrics.get("frames_analyzed", 0)
-                )
-            )
-        ),
+        face_frames,
+    )
+    analysis_available = bool(visual_metrics.get("analysis_available", True))
+    visual_available = (
+        visual_score is not None
+        and analysis_available
+        and face_detection_percent >= MIN_FACE_DETECTION_PERCENT
     )
 
-    if visual_score is None:
-        overall_raw = 0.6 * content_score + 0.4 * speech_score
+    if visual_available:
+        weights = dict(_MODALITY_WEIGHTS_WITH_VISUAL)
+        overall_raw = (
+            weights["content"] * content_score
+            + weights["speech"] * speech_score
+            + weights["visual"] * float(visual_score)
+        )
     else:
-        overall_raw = 0.4 * content_score + 0.3 * speech_score + 0.3 * visual_score
+        weights = dict(_MODALITY_WEIGHTS_NO_VISUAL)
+        visual_score = None
+        overall_raw = (
+            weights["content"] * content_score + weights["speech"] * speech_score
+        )
     overall_score = round(_clamp(overall_raw), 2)
 
     return {
@@ -334,6 +432,8 @@ def build_scorecard(
         "speech_score": speech_score,
         "visual_score": visual_score,
         "overall_score": overall_score,
+        "weights": weights,
+        "visual_analysis_available": visual_available,
         "text_metrics": text_metrics,
         "speech_metrics": speech_metrics,
         "visual_metrics": visual_metrics,
@@ -386,7 +486,11 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
         )
 
     word_count = _as_count(text.get("word_count"))
-    wpm = _number(speech.get("speaking_rate_wpm"))
+    wpm = _number(speech.get("articulation_wpm"))
+    if wpm <= 0:
+        wpm = _number(speech.get("speaking_rate_wpm"))
+    if wpm <= 0:
+        wpm = _number(speech.get("effective_wpm"))
     if wpm <= 0:
         wpm = _number(speech.get("words_per_minute"))
     if wpm > 0:
@@ -394,12 +498,12 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
         if state == "strength":
             add(
                 "speaking_rate",
-                "Speaking rate",
+                "Articulation rate",
                 f"{_fmt(wpm)} WPM",
                 state,
                 strength=(
-                    f"You delivered {word_count} words at a solid speaking rate "
-                    f"of {_fmt(wpm)} words per minute."
+                    f"You delivered {word_count} words at a solid articulation "
+                    f"rate of {_fmt(wpm)} words per minute."
                 ),
             )
         else:
@@ -407,16 +511,16 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 tip = "Slow down slightly and breathe at sentence boundaries."
             else:
                 tip = (
-                    "Aim for 120-180 words per minute by grouping ideas into "
-                    "short, complete sentences."
+                    "Aim for 120-180 words per minute of active speech by "
+                    "grouping ideas into short, complete sentences."
                 )
             add(
                 "speaking_rate",
-                "Speaking rate",
+                "Articulation rate",
                 f"{_fmt(wpm)} WPM",
                 state,
                 weakness=(
-                    f"Your speaking rate was {_fmt(wpm)} words per minute, "
+                    f"Your articulation rate was {_fmt(wpm)} words per minute, "
                     "outside the 120-180 WPM comfort zone."
                 ),
                 tip=tip,
@@ -463,12 +567,21 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
     if "pause_ratio" in speech:
         pause_ratio = _number(speech.get("pause_ratio"))
         pause_count = _as_count(speech.get("pause_count"))
+        raw_ppr = speech.get("pauses_per_minute")
+        ppr = _number(raw_ppr) if raw_ppr is not None else None
         pause_state = _status(pause_ratio, 0.08, 0.35)
+        if ppr is not None and ppr > 15.0:
+            pause_state = "weakness"
+        value_text = f"{_fmt(pause_ratio * 100, 0)}% ({pause_count})"
+        if ppr is not None:
+            value_text = (
+                f"{_fmt(pause_ratio * 100, 0)}% ({pause_count}, {_fmt(ppr)}/min)"
+            )
         if pause_state == "strength":
             add(
                 "pause",
                 "Pauses",
-                f"{_fmt(pause_ratio * 100, 0)}% ({pause_count})",
+                value_text,
                 pause_state,
                 strength=(
                     f"Pauses were well controlled: {pause_count} deliberate "
@@ -479,7 +592,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
             add(
                 "pause",
                 "Pauses",
-                f"{_fmt(pause_ratio * 100, 0)}% ({pause_count})",
+                value_text,
                 pause_state,
                 weakness=(
                     f"Pauses covered {_fmt(pause_ratio * 100, 0)}% of the answer, "
@@ -487,7 +600,8 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 ),
                 tip=(
                     "Use short, deliberate pauses at sentence boundaries instead "
-                    "of long gaps or rushed clusters."
+                    "of long gaps or rushed clusters; aim for a steady pauses-per-"
+                    "minute rate rather than counting raw pauses."
                 ),
             )
 
@@ -568,7 +682,7 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
                 "Structure the pitch as background -> key skills -> value to the "
                 "role -> a short closing."
             )
-        elif question_type == "behavioral":
+        elif question_type in {"behavioral", "situational"}:
             label = "STAR structure"
             strength = f"Clear STAR structure ({_fmt(star_value)}/10)."
             weakness = (
@@ -578,6 +692,20 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
             tip = (
                 "Rebuild the answer as Situation -> Task -> Action -> Result, "
                 "ending with a quantified result."
+            )
+        elif question_type == "technical":
+            label = "Technical reasoning"
+            strength = (
+                f"The explanation was logically structured and accurate "
+                f"({_fmt(star_value)}/10)."
+            )
+            weakness = (
+                f"Technical reasoning scored {_fmt(star_value)}/10; state the "
+                "problem, walk through the approach and name the trade-offs."
+            )
+            tip = (
+                "State the concept, walk through your approach step by step, "
+                "name one trade-off, then conclude."
             )
         else:
             label = "Answer structure"

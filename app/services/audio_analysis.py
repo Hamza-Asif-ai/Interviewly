@@ -1,4 +1,10 @@
-"""Audio signal analysis using librosa: speaking rate, pauses, pitch, energy."""
+"""Audio signal analysis using librosa: speaking rate, pauses, pitch, clarity.
+
+All time-dependent metrics are normalised by the actual clip/speaking duration
+so a 15-second answer and a 3-minute answer are judged fairly. Voice Activity
+Detection adapts to each clip's own background-noise floor instead of using a
+rigid fixed volume threshold.
+"""
 
 from __future__ import annotations
 
@@ -9,23 +15,84 @@ from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
+# A silence must last longer than this to count as a deliberate pause.
 PAUSE_THRESHOLD_S = 0.3
 
 
-def analyze_audio(audio_path: str, word_count: int = 0) -> Dict[str, Any]:
+def _clamp(value: float, low: float = 0.0, high: float = 10.0) -> float:
+    return max(low, min(high, value))
+
+
+def _pace_clarity(
+    articulation_wpm: float, pause_ratio: float, pitch_std: float
+) -> float:
+    """Heuristic 0-10 delivery clarity from articulation pace and prosody.
+
+    This is combined with the ASR confidence (when available) so the final
+    score reflects what the recogniser actually heard, not just pacing.
+    """
+    clarity = 5.0
+    if articulation_wpm <= 0:
+        clarity -= 2.0
+    elif 120 <= articulation_wpm <= 180:
+        clarity += 1.5
+    elif 90 <= articulation_wpm <= 220:
+        clarity += 0.7
+    else:
+        clarity -= 1.0
+
+    if 0.15 <= pause_ratio <= 0.35:
+        clarity += 1.5
+    elif pause_ratio < 0.10:
+        clarity -= 0.5
+    else:
+        clarity -= 0.5
+
+    if 20 < pitch_std < 80:
+        clarity += 1.0
+    elif pitch_std < 10:
+        clarity -= 0.5
+    return _clamp(clarity)
+
+
+def _empty_metrics(duration: float = 0.0) -> Dict[str, Any]:
+    return {
+        "speaking_rate_wpm": 0.0,
+        "articulation_wpm": 0.0,
+        "effective_wpm": 0.0,
+        "words_per_minute": 0.0,
+        "pause_ratio": 0.0,
+        "pause_count": 0,
+        "pauses_per_minute": 0.0,
+        "pitch_mean_hz": 0.0,
+        "pitch_std_hz": 0.0,
+        "energy_variance": 0.0,
+        "clarity_score": 0.0,
+        "asr_confidence": 0.0,
+        "duration_seconds": round(duration, 2),
+    }
+
+
+def analyze_audio(
+    audio_path: str,
+    word_count: int = 0,
+    asr_confidence: float = 0.0,
+    duration_seconds: float | None = None,
+) -> Dict[str, Any]:
     """Analyse a 16 kHz mono WAV file using librosa.
 
     Args:
         audio_path: Path to the 16 kHz mono WAV file.
-        word_count: Number of words in the transcript (for the WPM estimate).
+        word_count: Number of words in the transcript.
+        asr_confidence: Optional 0-1 recogniser confidence (avg word probability).
+        duration_seconds: Optional known duration to avoid re-decoding metadata.
 
     Returns:
-        speaking_rate_wpm: Transcribed words per minute over voiced speaking time.
-        pause_ratio: Fraction of total duration spent in deliberate pauses (>0.3s).
-        pitch_mean_hz: Mean fundamental frequency of voiced segments.
-        pitch_std_hz: Standard deviation of fundamental frequency.
-        energy_variance: Variance of frame-level RMS energy.
-        clarity_score: Heuristic 0-10 score combining WPM, pauses and pitch variance.
+        articulation_wpm: Transcribed words / active speaking minutes.
+        effective_wpm: Transcribed words / total clip minutes (includes silence).
+        pauses_per_minute: Deliberate pauses per minute of clip.
+        pause_ratio: Fraction of total duration spent in deliberate pauses.
+        clarity_score: 0-10 blend of ASR confidence and articulation pacing.
     """
     if not os.path.exists(audio_path):
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
@@ -37,31 +104,32 @@ def analyze_audio(audio_path: str, word_count: int = 0) -> Dict[str, Any]:
     import numpy as np
 
     y, sr = librosa.load(audio_path, sr=16000, mono=True)
-    duration = librosa.get_duration(y=y, sr=sr)
+    duration = float(duration_seconds or 0.0) or float(
+        librosa.get_duration(y=y, sr=sr)
+    )
     if duration < 0.01:
         logger.info("Audio analysis finished in %.2fs", time.time() - started)
-        return {
-            "speaking_rate_wpm": 0.0,
-            "words_per_minute": 0.0,
-            "pause_ratio": 0.0,
-            "pause_count": 0,
-            "pitch_mean_hz": 0.0,
-            "pitch_std_hz": 0.0,
-            "energy_variance": 0.0,
-            "clarity_score": 0.0,
-        }
+        return _empty_metrics(duration)
 
-    # Voice Activity Detection using RMS energy
+    # ---- Adaptive Voice Activity Detection ------------------------------- #
     frame_length = 2048
     hop_length = 512
     rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
-    threshold = float(np.percentile(rms, 30)) * 0.6
-    threshold = max(threshold, 0.001)
-
-    frames = len(rms)
     frame_duration = hop_length / sr
-    voiced_mask = rms > threshold
-    # Sum the durations of contiguous voiced segments.
+
+    noise_floor = float(np.percentile(rms, 10))
+    peak_energy = float(np.percentile(rms, 90))
+    if peak_energy <= 1e-6:
+        voiced_mask = np.zeros(len(rms), dtype=bool)
+    else:
+        # Threshold sits above the clip's own noise floor but is capped below
+        # the peak so continuous speech is never mistaken for silence.
+        adaptive = noise_floor + 0.15 * (peak_energy - noise_floor)
+        adaptive = max(adaptive, noise_floor * 1.2, 1e-4)
+        adaptive = min(adaptive, peak_energy * 0.9)
+        voiced_mask = rms > adaptive
+
+    # Voiced (active speaking) time = sum of contiguous voiced runs.
     voiced_seconds = 0.0
     run = 0
     for is_voiced in voiced_mask:
@@ -72,8 +140,8 @@ def analyze_audio(audio_path: str, word_count: int = 0) -> Dict[str, Any]:
             run = 0
     if run:
         voiced_seconds += run * frame_duration
-    # Only silence long enough to be a deliberate pause (>0.3s) contributes to
-    # the pause count and the pause ratio; micro-gaps are part of normal speech.
+
+    # Only silences longer than PAUSE_THRESHOLD_S count as deliberate pauses.
     pause_count = 0
     pause_seconds = 0.0
     silent_run = 0
@@ -91,16 +159,19 @@ def analyze_audio(audio_path: str, word_count: int = 0) -> Dict[str, Any]:
         pause_count += 1
         pause_seconds += trailing_seconds
 
-    # Real speaking rate: transcribed words over voiced (speaking) time, plus
-    # the overall transcript WPM over the full clip duration.
+    # ---- Duration-normalised speaking rates ------------------------------ #
     if voiced_seconds > 0:
-        wpm = round(word_count / (voiced_seconds / 60.0), 1)
+        articulation_wpm = round(word_count / (voiced_seconds / 60.0), 1)
     else:
-        wpm = 0.0
-    overall_wpm = round(word_count / (duration / 60.0), 1) if word_count else 0.0
+        articulation_wpm = 0.0
+    effective_wpm = (
+        round(word_count / (duration / 60.0), 1) if word_count else 0.0
+    )
+    minutes = max(duration / 60.0, 0.01)
+    pauses_per_minute = round(pause_count / minutes, 2)
 
-    # Pitch (F0) via pyin
-    f0, voiced_flag, _ = librosa.pyin(
+    # ---- Pitch (F0) via pyin --------------------------------------------- #
+    f0, _voiced_flag, _ = librosa.pyin(
         y, fmin=50, fmax=500, sr=sr, hop_length=hop_length
     )
     f0 = np.asarray(f0)
@@ -108,44 +179,31 @@ def analyze_audio(audio_path: str, word_count: int = 0) -> Dict[str, Any]:
     pitch_mean = float(np.mean(voiced_f0)) if len(voiced_f0) > 0 else 0.0
     pitch_std = float(np.std(voiced_f0)) if len(voiced_f0) > 0 else 0.0
 
-    # Energy variance
     energy_var = float(np.var(rms))
-
-    # Pause ratio from qualifying pauses only
     pause_ratio = round(pause_seconds / max(duration, 0.01), 3)
 
-    # Clarity score heuristic (0-10)
-    # Good: 120-180 wpm, 0.2-0.35 pause ratio, moderate pitch variation
-    clarity = 5.0
-    # Speaking rate contribution
-    if 120 <= wpm <= 180:
-        clarity += 1.5
-    elif 90 <= wpm <= 220:
-        clarity += 0.7
+    # ---- Clarity: ASR confidence + articulation pacing ------------------- #
+    confidence = _clamp(float(asr_confidence or 0.0), 0.0, 1.0)
+    pace_clarity = _pace_clarity(articulation_wpm, pause_ratio, pitch_std)
+    if confidence > 0.0:
+        clarity = 0.55 * (confidence * 10.0) + 0.45 * pace_clarity
     else:
-        clarity -= 1.0
-    # Pause ratio
-    if 0.15 <= pause_ratio <= 0.35:
-        clarity += 1.5
-    elif pause_ratio < 0.10:
-        clarity -= 0.5  # too fast / no breathing
-    else:
-        clarity -= 0.5
-    # Pitch variation (reduces monotony penalty)
-    if 20 < pitch_std < 80:
-        clarity += 1.0
-    elif pitch_std < 10:
-        clarity -= 0.5
-    clarity = round(max(0.0, min(10.0, clarity)), 2)
+        clarity = pace_clarity
+    clarity = round(_clamp(clarity), 2)
 
     logger.info("Audio analysis finished in %.2fs", time.time() - started)
     return {
-        "speaking_rate_wpm": max(0, wpm),
-        "words_per_minute": max(0.0, overall_wpm),
+        "speaking_rate_wpm": max(0.0, articulation_wpm),
+        "articulation_wpm": max(0.0, articulation_wpm),
+        "effective_wpm": max(0.0, effective_wpm),
+        "words_per_minute": max(0.0, effective_wpm),
         "pause_ratio": pause_ratio,
-        "pause_count": pause_count,
+        "pause_count": int(pause_count),
+        "pauses_per_minute": max(0.0, pauses_per_minute),
         "pitch_mean_hz": round(pitch_mean, 1),
         "pitch_std_hz": round(pitch_std, 2),
         "energy_variance": round(energy_var, 6),
         "clarity_score": clarity,
+        "asr_confidence": round(confidence, 4),
+        "duration_seconds": round(duration, 2),
     }

@@ -77,8 +77,8 @@ class Settings:
         # compound terms without adding noticeable latency.
         self.whisper_initial_prompt: str = os.getenv(
             "WHISPER_INITIAL_PROMPT",
-            "This is a professional job interview or video resume discussing "
-            "university education, finance, varsity sports, skills, internships, "
+            "This is a professional job interview or video resume. The speaker "
+            "may discuss their background, skills, projects, technical concepts "
             "and career goals.",
         ).strip()
         self.whisper_beam_size: int = max(

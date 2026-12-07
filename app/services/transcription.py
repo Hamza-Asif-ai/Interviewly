@@ -38,6 +38,9 @@ class TranscriptionResult:
     original: str
     translation: str = ""
     language: str = ""
+    # 0-1 recogniser confidence derived from Whisper word log-probabilities.
+    # 0.0 means "unavailable" (e.g. the hosted API path or a mocked engine).
+    confidence: float = 0.0
 
     @property
     def display_text(self) -> str:
@@ -51,16 +54,25 @@ def normalize_transcription(value: Any) -> TranscriptionResult:
         return value
     if isinstance(value, str):
         return TranscriptionResult(original=value)
+    try:
+        confidence = float(getattr(value, "confidence", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        confidence = 0.0
     return TranscriptionResult(
         original=getattr(value, "original", "") or "",
         translation=getattr(value, "translation", "") or "",
         language=getattr(value, "language", "") or "",
+        confidence=max(0.0, min(1.0, confidence)),
     )
 
 
-_WHISPER_MODEL = None
+# Side-channel for ASR confidence. ``_transcribe_local`` must keep its public
+# 2-tuple ``(text, language)`` contract (callers and tests patch it), so the
+# confidence produced by the detailed path is published here instead of being
+# returned from the wrapper.
+_LOCAL_CONFIDENCE = 0.0
 
-FALLBACK_STT_PROMPT = """SAMPLE_TRANSCRIPT_RESPONSE_FOR_TESTING"""
+_WHISPER_MODEL = None
 
 _FFMPEG_EXE: str | None = None
 
@@ -259,8 +271,41 @@ def _ensure_ffmpeg_on_path() -> None:
         logger.debug("Could not stage bundled ffmpeg: %s", exc)
 
 
-def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str, str]:
-    """Transcribe with faster-whisper and return (text, detected language)."""
+def _segment_confidence(segments: Any) -> tuple[str, float]:
+    """Join segment text and derive a 0-1 confidence from log-probabilities.
+
+    faster-whisper exposes ``avg_logprob`` (log probability of the segment) and
+    ``no_speech_prob``. We convert both into probabilities and average them so
+    clarity can reflect what the recogniser actually heard. Any engine that
+    does not expose these fields yields 0.0 ("unavailable").
+    """
+    import math
+
+    parts: list[str] = []
+    probs: list[float] = []
+    for segment in segments:
+        parts.append(getattr(segment, "text", "") or "")
+        avg_logprob = getattr(segment, "avg_logprob", None)
+        if avg_logprob is not None:
+            try:
+                logprob = max(-5.0, min(0.0, float(avg_logprob)))
+                probs.append(math.exp(logprob))
+            except (TypeError, ValueError):
+                pass
+        no_speech = getattr(segment, "no_speech_prob", None)
+        if no_speech is not None:
+            try:
+                probs.append(1.0 - max(0.0, min(1.0, float(no_speech))))
+            except (TypeError, ValueError):
+                pass
+    confidence = sum(probs) / len(probs) if probs else 0.0
+    return "".join(parts).strip(), max(0.0, min(1.0, confidence))
+
+
+def _transcribe_local_detailed(
+    audio_path: str, language: str | None = None
+) -> tuple[str, str, float]:
+    """Transcribe with faster-whisper and return (text, language, confidence)."""
     _ensure_ffmpeg_on_path()
     model = _load_local_model()
     lang = (language or settings.whisper_lang or "").strip()
@@ -278,14 +323,25 @@ def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str
     if settings.whisper_initial_prompt:
         kwargs["initial_prompt"] = settings.whisper_initial_prompt
     raw = model.transcribe(audio_path, **kwargs)
+    confidence = 0.0
     if isinstance(raw, tuple):
         # faster-whisper returns (segment_iterator, transcription_info).
         segments, info = raw[0], raw[1]
-        text = "".join(segment.text for segment in segments).strip()
+        text, confidence = _segment_confidence(segments)
         detected = (getattr(info, "language", "") or lang or "").strip()
     else:
-        text = (raw.get("text") or "").strip()
-        detected = (raw.get("language") or lang or "").strip()
+        text = ((raw or {}).get("text") or "").strip()
+        detected = ((raw or {}).get("language") or lang or "").strip()
+    global _LOCAL_CONFIDENCE
+    _LOCAL_CONFIDENCE = confidence
+    return text, detected, confidence
+
+
+def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str, str]:
+    """Transcribe with faster-whisper and return (text, detected language)."""
+    text, detected, confidence = _transcribe_local_detailed(audio_path, language)
+    global _LOCAL_CONFIDENCE
+    _LOCAL_CONFIDENCE = confidence
     return text, detected
 
 
@@ -364,15 +420,19 @@ def transcribe_audio(
     logger.info("Starting Whisper transcription pipeline...")
     text = ""
     engine_worked = False
+    confidence = 0.0
     detected_language = (language or settings.whisper_lang or "").strip()
     if not settings.whisper_api_enabled:
         try:
+            global _LOCAL_CONFIDENCE
+            _LOCAL_CONFIDENCE = 0.0
             text, local_language = run_with_timeout(
                 _transcribe_local,
                 audio_path,
                 language,
                 label="Whisper transcription",
             )
+            confidence = _LOCAL_CONFIDENCE
             engine_worked = True
             detected_language = detected_language or local_language
             if not text.strip():
@@ -391,6 +451,7 @@ def transcribe_audio(
                 label="Whisper API transcription",
             )
             engine_worked = True
+            confidence = 0.0
         except StepTimeoutError:
             raise
         except Exception as exc:
@@ -421,5 +482,8 @@ def transcribe_audio(
             translation = candidate.strip()
     gc.collect()
     return TranscriptionResult(
-        original=text, translation=translation, language=detected_language
+        original=text,
+        translation=translation,
+        language=detected_language,
+        confidence=max(0.0, min(1.0, float(confidence or 0.0))),
     )
