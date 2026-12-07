@@ -317,8 +317,10 @@ _FILLER_METRIC_KEYS = {
     "filler_words_per_minute",
 }
 # Legacy columns that must never be rendered as their own rows (their values
-# are shown under the canonical Effective/Articulation WPM labels).
-_GLOBAL_SKIP_KEYS = {"words_per_minute", "speaking_rate_wpm"}
+# are shown under the canonical Effective/Articulation WPM labels). The
+# canonical ``effective_wpm`` is emitted solely by the Speech spec, so it must
+# never leak through the Text forward-compatibility pass as a duplicate.
+_GLOBAL_SKIP_KEYS = {"words_per_minute", "speaking_rate_wpm", "effective_wpm"}
 # Canonical -> legacy fallback so old reports still populate the canonical row.
 _CANONICAL_FALLBACKS = {
     canonical: alias for alias, canonical in SPEECH_LEGACY_ALIASES.items()

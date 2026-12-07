@@ -33,6 +33,8 @@ RULES:
 - NEVER praise and criticise the same metric. A metric listed under STRENGTH
   METRICS must never appear in weaknesses, and a metric listed under WEAKNESS
   METRICS must never appear in strengths.
+- Compare Effective WPM against the 130-160 WPM conversational target and
+  Articulation WPM against its own 160-210 WPM active-speech range.
 - Tie every weakness to at least one concrete metric value. Be kind but honest."""
 
 SCORE_TIPS_PROMPT = """You are an elite interview coach. A candidate practised an
@@ -53,6 +55,10 @@ RULES:
 - Give exactly 3 specific, actionable improvement tips, each tied to a WEAKNESS METRIC.
 - NEVER tell the candidate to change a STRENGTH METRIC, and never mention the
   same metric as both a strength and an improvement area.
+- Apply the correct WPM target to each metric: compare Effective WPM against the
+  130-160 WPM conversational target, but compare Articulation WPM against its own
+  160-210 WPM active-speech range. Never ask a candidate to lower Articulation WPM
+  into the 130-160 conversational target.
 - Do not invent metrics that are not listed above. Be kind but honest."""
 
 
@@ -68,15 +74,21 @@ _MODALITY_WEIGHTS_NO_VISUAL = {"content": 0.55, "speech": 0.45, "visual": 0.0}
 _FILLER_KEYS = ("filler_word_count", "filler_word_counts", "filler_words_per_minute")
 
 _FACT_STRENGTH_ORDER = [
-    "speaking_rate", "filler", "eye_contact", "pause", "clarity", "pitch",
-    "star", "relevance", "conciseness", "posture", "head_movement",
-    "face_detection", "word_count",
+    "speaking_rate", "articulation_wpm", "filler", "eye_contact", "pause",
+    "clarity", "pitch", "star", "relevance", "conciseness", "posture",
+    "head_movement", "face_detection", "word_count",
 ]
 _FACT_WEAKNESS_ORDER = [
     "face_detection", "clarity", "star", "relevance", "conciseness",
-    "speaking_rate", "pause", "filler", "pitch", "eye_contact", "posture",
-    "head_movement",
+    "articulation_wpm", "speaking_rate", "pause", "filler", "pitch",
+    "eye_contact", "posture", "head_movement",
 ]
+
+# Conversational pace is measured over the whole answer (including pauses),
+# while articulation is measured over active speech only. They therefore have
+# different realistic targets and must never be judged against each other.
+EFFECTIVE_WPM_RANGE = (130.0, 160.0)
+ARTICULATION_WPM_RANGE = (160.0, 210.0)
 
 _CONTENT_WEIGHTS = {
     "behavioral": {"star": 0.40, "relevance": 0.35, "conciseness": 0.25},
@@ -90,9 +102,11 @@ _CONTENT_WEIGHTS = {
 _METRIC_PATTERNS = {
     "speaking_rate": re.compile(
         r"\b(?:wpm|words?\s+per\s+minute|speaking\s+rate|speaking\s+pace|"
-        r"articulation|effective\s+wpm|pacing|brisk|slow\s+down|speed\s+up)\b",
+        r"effective\s+wpm|conversational\s+(?:pace|rate|wpm)|pacing|brisk|"
+        r"slow\s+down|speed\s+up)\b",
         re.IGNORECASE,
     ),
+    "articulation_wpm": re.compile(r"\barticulation\b", re.IGNORECASE),
     "filler": re.compile(
         r"\bfiller|\bum\b|\buh\b|\byou know\b|\bmatlab\b|\byaani\b|\bbasically\b",
         re.IGNORECASE,
@@ -486,46 +500,123 @@ def _metric_facts(scorecard: Dict[str, Any]) -> List[Dict[str, str]]:
         )
 
     word_count = _as_count(text.get("word_count"))
-    wpm = _number(speech.get("articulation_wpm"))
-    if wpm <= 0:
-        wpm = _number(speech.get("speaking_rate_wpm"))
-    if wpm <= 0:
-        wpm = _number(speech.get("effective_wpm"))
-    if wpm <= 0:
-        wpm = _number(speech.get("words_per_minute"))
-    if wpm > 0:
-        state = _status(wpm, 120.0, 180.0)
+
+    text_effective = _number(text.get("effective_wpm"))
+    if text_effective <= 0:
+        text_effective = _number(text.get("words_per_minute"))
+
+    effective_wpm = _number(speech.get("effective_wpm"))
+    if effective_wpm <= 0:
+        effective_wpm = _number(speech.get("words_per_minute"))
+    if effective_wpm <= 0:
+        effective_wpm = text_effective
+
+    articulation_wpm = _number(speech.get("articulation_wpm"))
+    if articulation_wpm <= 0:
+        articulation_wpm = _number(speech.get("speaking_rate_wpm"))
+
+    has_effective = effective_wpm > 0
+    has_articulation = articulation_wpm > 0
+    # Legacy scorecards expose a single rate. Treat it as the conversational
+    # (effective) pace and never judge the same number against two different
+    # targets.
+    if not has_effective and has_articulation:
+        effective_wpm = articulation_wpm
+        has_effective = True
+        has_articulation = False
+
+    if has_effective:
+        low, high = EFFECTIVE_WPM_RANGE
+        state = _status(effective_wpm, low, high)
+        value_text = (
+            f"{_fmt(effective_wpm)} WPM (target {low:.0f}-{high:.0f})"
+        )
         if state == "strength":
             add(
                 "speaking_rate",
-                "Articulation rate",
-                f"{_fmt(wpm)} WPM",
+                "Effective WPM",
+                value_text,
                 state,
                 strength=(
-                    f"You delivered {word_count} words at a solid articulation "
-                    f"rate of {_fmt(wpm)} words per minute."
+                    f"You delivered {word_count} words at an effective pace of "
+                    f"{_fmt(effective_wpm)} WPM, within the 130-160 WPM "
+                    "conversational target."
                 ),
             )
         else:
-            if wpm > 180:
-                tip = "Slow down slightly and breathe at sentence boundaries."
+            if effective_wpm > high:
+                tip = (
+                    "Slow down the overall pace and add brief pauses so your "
+                    "effective rate stays within 130-160 WPM."
+                )
+                weakness = (
+                    f"Your effective pace was {_fmt(effective_wpm)} WPM, above "
+                    "the 130-160 WPM conversational target."
+                )
             else:
                 tip = (
-                    "Aim for 120-180 words per minute of active speech by "
-                    "grouping ideas into short, complete sentences."
+                    "Aim for the 130-160 WPM conversational target by grouping "
+                    "ideas into short, complete sentences."
+                )
+                weakness = (
+                    f"Your effective pace was {_fmt(effective_wpm)} WPM, below "
+                    "the 130-160 WPM conversational target."
                 )
             add(
                 "speaking_rate",
-                "Articulation rate",
-                f"{_fmt(wpm)} WPM",
+                "Effective WPM",
+                value_text,
                 state,
-                weakness=(
-                    f"Your articulation rate was {_fmt(wpm)} words per minute, "
-                    "outside the 120-180 WPM comfort zone."
-                ),
+                weakness=weakness,
                 tip=tip,
             )
-    elif word_count > 0:
+
+    if has_articulation:
+        low, high = ARTICULATION_WPM_RANGE
+        state = _status(articulation_wpm, low, high)
+        value_text = (
+            f"{_fmt(articulation_wpm)} WPM (target {low:.0f}-{high:.0f})"
+        )
+        if state == "strength":
+            add(
+                "articulation_wpm",
+                "Articulation WPM",
+                value_text,
+                state,
+                strength=(
+                    f"Your articulation rate of {_fmt(articulation_wpm)} WPM "
+                    "fits the 160-210 WPM active-speech range."
+                ),
+            )
+        else:
+            if articulation_wpm > high:
+                tip = (
+                    "Slow down your active speech toward the 160-210 WPM range "
+                    "by pausing at phrase boundaries instead of rushing."
+                )
+                weakness = (
+                    f"Your articulation rate was {_fmt(articulation_wpm)} WPM, "
+                    "above the 160-210 WPM active-speech target."
+                )
+            else:
+                tip = (
+                    "Aim for 160-210 WPM during active speech by linking words "
+                    "smoothly and reducing long hesitations."
+                )
+                weakness = (
+                    f"Your articulation rate was {_fmt(articulation_wpm)} WPM, "
+                    "below the 160-210 WPM active-speech target."
+                )
+            add(
+                "articulation_wpm",
+                "Articulation WPM",
+                value_text,
+                state,
+                weakness=weakness,
+                tip=tip,
+            )
+
+    if not has_effective and word_count > 0:
         add(
             "word_count",
             "Word count",
@@ -919,11 +1010,27 @@ def _sorted_facts(
 
 
 def _metric_ids_in_text(text: str) -> Set[str]:
-    return {
+    text = text or ""
+    ids = {
         metric_id
         for metric_id, pattern in _METRIC_PATTERNS.items()
-        if pattern.search(text or "")
+        if pattern.search(text)
     }
+    # The generic rate pattern also matches "WPM", so disambiguate the two rate
+    # metrics by which wording the sentence explicitly uses.
+    explicit_articulation = bool(
+        re.search(r"\barticulation\b", text, re.IGNORECASE)
+    )
+    explicit_effective = bool(
+        re.search(r"\beffective\b|\bconversational\b", text, re.IGNORECASE)
+    )
+    if explicit_articulation and not explicit_effective:
+        ids.discard("speaking_rate")
+        ids.add("articulation_wpm")
+    elif explicit_effective and not explicit_articulation:
+        ids.discard("articulation_wpm")
+        ids.add("speaking_rate")
+    return ids
 
 
 def _filter_partitioned_items(
