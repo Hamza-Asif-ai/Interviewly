@@ -295,7 +295,7 @@ class TestItem5NoSpeech:
         with pytest.raises(TranscriptionError):
             transcribe_audio(str(Path("data/prep_guide_fallback.json")))
 
-    def test_gradio_shows_no_speech_and_deletes_video(self, monkeypatch, tmp_path) -> None:
+    def test_gradio_shows_no_speech_and_preserves_video(self, monkeypatch, tmp_path) -> None:
         video = tmp_path / "practice.mp4"
         video.write_bytes(b"video")
         monkeypatch.setattr(gradio_app, "extract_audio_from_video", lambda v, a: None)
@@ -307,7 +307,8 @@ class TestItem5NoSpeech:
         )
         with pytest.raises(gr.Error, match="No speech detected"):
             gradio_app._analyze_practice_handler(str(video), "Tell me about yourself", "Auto", False)
-        assert not video.exists()
+        # The staged video must survive a failed analysis so it can be retried.
+        assert video.exists()
 
 
 class TestItem6Privacy:
@@ -390,7 +391,8 @@ class TestItem6Privacy:
         video = tmp_path / "demo.mp4"
         video.write_bytes(b"video")
         gradio_app._analyze_practice_handler(str(video), "Q", "Auto", True)
-        assert not video.exists()
+        # Fast Mode never consumes the video; it stays staged for a real run.
+        assert video.exists()
 
     def test_footer_and_readme_are_truthful(self) -> None:
         footer = gradio_app.FOOTER.lower()

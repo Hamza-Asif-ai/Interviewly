@@ -138,7 +138,7 @@ Video Upload → ffmpeg Audio Extraction (16 kHz mono WAV)
    └─ OpenCV + MediaPipe Video Analysis (face, eye contact, posture)     [parallel]
 → Weighted Scorecard (Content 40% / Speech 30% / Visual 30%)
 → LLM Review (strengths / weaknesses / improvement tips) → SQLite
-→ Practice video + audio deleted immediately after analysis; records expire via retention cleanup
+→ Extracted audio deleted after analysis; the staged practice video is kept for the session for re-scoring and removed on clear/replace or by retention cleanup
 ```
 
 ---
@@ -204,7 +204,7 @@ Model names were checked against Google's official Models page. On Render, updat
 | `PDF_TTL_HOURS` | `48` | Generated PDFs older than this are deleted before each export and during retention cleanup |
 | `PDF_FONT_PATH` | (auto) | Optional path to a DejaVu Unicode `.ttf`; no font is bundled or claimed |
 
-Uploaded files are deleted in `finally` blocks as soon as processing succeeds or fails. The text extracted from the uploaded CV is sent to the configured LLM provider along with the transcript and pasted text for scoring/guide generation; scorecards, transcripts and guides are retained only until the configured retention window expires.
+Uploaded CVs are deleted in `finally` blocks as soon as processing succeeds or fails, and extracted audio is deleted after analysis. Practice videos are kept staged for the active session so the same recording can be re-scored against a new question without re-uploading; they are deleted when the user clears or replaces the video, or when retention cleanup expires them. The text extracted from the uploaded CV is sent to the configured LLM provider along with the transcript and pasted text for scoring/guide generation; scorecards, transcripts and guides are retained only until the configured retention window expires.
 
 ---
 
@@ -336,7 +336,7 @@ interviewly/
 ├── data/
 │   ├── prep_guide_fallback.json    # Explicit Fast-Mode demo guide (5+3+5+5)
 │   ├── practice_scorecard_fallback.json  # Fast-Mode demo scorecard
-│   ├── uploads/                    # Temp CV/video staging (cleared post-processing)
+│   ├── uploads/                    # Temp CV staging; practice videos staged for the active session
 │   ├── pdfs/                       # Exported prep-guide PDFs
 │   ├── chroma/                     # ChromaDB persistent embeddings
 │   └── interviewly.db              # SQLite database
@@ -381,7 +381,7 @@ interviewly/
 - **Speaking rate depends on transcription.** `speaking_rate_wpm` divides the transcribed word count by the voiced-audio time (sum of voiced segments), so an empty or garbled transcript skews it; it still relies on the RMS-energy VAD to find voiced segments.
 - **Heuristic scoring is coarser than the LLM path.** Without an API key, STAR/relevance/conciseness use keyword matching rather than LLM grading.
 - **Single-speaker, front-facing assumption.** Visual analysis is tuned for one candidate mostly facing the camera; multiple faces or occlusion reduce accuracy.
-- **Privacy-first means no replay.** Practice videos and extracted audio are deleted immediately after analysis; scorecards and transcripts are deleted when the retention window expires.
+- **Privacy-first staging.** Extracted audio is deleted immediately after analysis, and the staged practice video is kept only for the active session (for re-scoring against another question) until it is cleared/replaced or expired by retention cleanup; scorecards and transcripts are deleted when the retention window expires.
 - **Gemini free-tier quota is small.** Google's free tier bills per-model daily; heavy demos can hit `429`. Use a paid key, or Fast Mode for an explicitly labelled demo.
 - **PDF export uses a Unicode font when available.** Without a DejaVu font, core fonts are used; scanned PDFs require OCR and are reported clearly.
 

@@ -53,12 +53,14 @@ NO_SPEECH_MESSAGE = (
     f"{MIN_TRANSCRIPT_WORDS} words. Record again with clear audio and retry."
 )
 FOOTER = (
-    "**Privacy:** CVs and videos are staged briefly on this server, and the uploaded "
-    "files are deleted as soon as processing finishes or fails. The text extracted "
-    "from your uploaded CV, the transcript and the text you paste are sent to the "
-    "configured LLM provider for scoring and guide generation. Scorecards, "
-    "transcripts and guides are retained in SQLite and PDFs until the configured "
-    "retention window expires."
+    "**Privacy:** Uploaded CVs are staged briefly on this server and deleted as "
+    "soon as processing finishes or fails. Practice videos are kept for your active "
+    "session so you can re-score the same recording against a different question; "
+    "they are deleted when you clear or replace the video, or when retention "
+    "cleanup expires them. The text extracted from your uploaded CV, the transcript "
+    "and the text you paste are sent to the configured LLM provider for scoring and "
+    "guide generation. Scorecards, transcripts and guides are retained in SQLite "
+    "and PDFs until the configured retention window expires."
 )
 
 
@@ -69,6 +71,59 @@ def _delete_temp_file(path: str | None) -> None:
             os.remove(path)
     except OSError as exc:  # pragma: no cover - cleanup must never raise
         logger.warning("Could not remove temp file %s: %s", path, exc)
+
+
+def _video_identity(path: str | None) -> str | None:
+    """Return a stable identity for a staged video (path + size + mtime)."""
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}"
+
+
+def _cache_matches(state: Any, video: str | None, language: str) -> bool:
+    """Whether the cached extraction artifacts can be reused for this request."""
+    if not isinstance(state, dict):
+        return False
+    identity = _video_identity(video)
+    if identity is None or state.get("identity") != identity:
+        return False
+    if state.get("language") != language:
+        return False
+    return all(
+        key in state
+        for key in ("transcript", "speech_metrics", "visual_metrics", "duration")
+    )
+
+
+def _discard_staged_video(state: Any) -> None:
+    """Delete the staged video referenced by a State payload, if any."""
+    if isinstance(state, dict):
+        _delete_temp_file(state.get("video_path"))
+
+
+def _on_video_change(new_video: str | None, state: Any) -> Dict[str, Any] | None:
+    """Invalidate the cache and remove the previous staged video on replacement."""
+    previous = state.get("video_path") if isinstance(state, dict) else None
+    new_abs = os.path.abspath(new_video) if new_video else None
+    if previous and os.path.abspath(previous) != new_abs:
+        _delete_temp_file(previous)
+    if new_video and os.path.exists(new_video):
+        return {
+            "video_path": os.path.abspath(new_video),
+            "identity": _video_identity(new_video),
+            "language": None,
+        }
+    return None
+
+
+def _on_video_clear(state: Any) -> None:
+    """Drop the cache and delete the staged video when the user clears it."""
+    _discard_staged_video(state)
+    return None
 
 
 def _run(coro) -> Any:
@@ -516,91 +571,99 @@ def _analyze_practice_handler(
     question_prompt: str,
     language: str = "Auto",
     fast_mode: bool = False,
+    state: Any = None,
 ) -> tuple:
     """Analyze a practice video end to end and return display outputs."""
     import traceback
 
-    video_path = ""
     audio_path = ""
     try:
         if fast_mode:
             logger.info("Practice Engine: Fast Mode ON - serving cached scorecard.")
             data = _load_practice_fallback()
-            return _render_practice(
-                data["scorecard"], data["review"], data["transcript"], demo=True
+            return (
+                *_render_practice(
+                    data["scorecard"], data["review"], data["transcript"], demo=True
+                ),
+                state,
             )
 
         if video is None or not os.path.exists(video):
             raise gr.Error("Please upload or record a practice video.")
 
-        video_path = video
-        base = os.path.splitext(video)[0]
-        audio_path = base + ".wav"
         os.makedirs(settings.upload_dir, exist_ok=True)
 
-        extract_audio_from_video(video_path, audio_path)
-        duration = _probe_duration(audio_path)
-        language_code = {"English": "en", "Urdu": "ur"}.get(language, "")
-        transcription = normalize_transcription(
-            transcribe_audio(audio_path, language_code)
-        )
-        transcript = transcription.original
-        if len(transcript.split()) < MIN_TRANSCRIPT_WORDS:
-            raise gr.Error(NO_SPEECH_MESSAGE)
+        # Reuse expensive extraction artifacts when only the question changed.
+        reuse = _cache_matches(state, video, language)
+        if reuse:
+            logger.info("Practice Engine: reusing cached extraction artifacts.")
+            transcript = state["transcript"]
+            transcription_display = state.get("transcript_display") or transcript
+            speech_metrics = state["speech_metrics"]
+            visual_metrics = state["visual_metrics"]
+            duration = state["duration"]
+            asr_confidence = state.get("asr_confidence", 0.0)
+        else:
+            base = os.path.splitext(video)[0]
+            audio_path = base + ".wav"
 
-        word_count = len(transcript.split())
+            extract_audio_from_video(video, audio_path)
+            duration = _probe_duration(audio_path)
+            language_code = {"English": "en", "Urdu": "ur"}.get(language, "")
+            transcription = normalize_transcription(
+                transcribe_audio(audio_path, language_code)
+            )
+            transcript = transcription.original
+            if len(transcript.split()) < MIN_TRANSCRIPT_WORDS:
+                raise gr.Error(NO_SPEECH_MESSAGE)
+
+            transcription_display = transcription.display_text
+            word_count = len(transcript.split())
+            speech_metrics = analyze_audio(
+                audio_path,
+                word_count,
+                duration_seconds=duration,
+                asr_confidence=transcription.confidence,
+            )
+            visual_metrics = analyze_video(video)
+            asr_confidence = transcription.confidence
+
+        # Content scoring depends on the question, so always recompute it.
         text_metrics = _run(
             analyze_text(
                 transcript, duration, question_prompt,
-                scoring_text=transcription.display_text,
+                scoring_text=transcription_display,
             )
         )
-        speech_metrics = analyze_audio(
-            audio_path,
-            word_count,
-            duration_seconds=duration,
-            asr_confidence=transcription.confidence,
-        )
-        visual_metrics = analyze_video(video_path)
         scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
         review = _run(analyze_report_with_llm(scorecard))
         gc.collect()
 
-        db = SessionLocal()
-        try:
-            session = DBSession(title="Practice session")
-            db.add(session)
-            db.flush()
-            video_row = PracticeVideo(
-                session_id=session.id,
-                filename=os.path.basename(video_path),
-                stored_path=video_path,
-                audio_path=audio_path,
-                duration_seconds=duration,
-                question_prompt=question_prompt,
-                trash=True,
-            )
-            db.add(video_row)
-            db.flush()
-            db.add(
-                AnalysisReport(
-                    video_id=video_row.id,
-                    transcript=transcript,
-                    report_json=json.dumps(
-                        {
-                            **scorecard,
-                            **review,
-                            "transcript_display": transcription.display_text,
-                        }
-                    ),
-                )
-            )
-            db.commit()
-        finally:
-            db.close()
+        _persist_practice_report(
+            video,
+            audio_path,
+            duration,
+            question_prompt,
+            transcript,
+            transcription_display,
+            scorecard,
+            review,
+        )
 
-        return _render_practice(
-            scorecard, review, transcription.display_text
+        new_state = {
+            "identity": _video_identity(video),
+            "video_path": os.path.abspath(video),
+            "language": language,
+            "duration": duration,
+            "transcript": transcript,
+            "transcript_display": transcription_display,
+            "speech_metrics": speech_metrics,
+            "visual_metrics": visual_metrics,
+            "asr_confidence": asr_confidence,
+        }
+        return (
+            *_render_practice(scorecard, review, transcription_display),
+            new_state,
         )
     except gr.Error:
         raise
@@ -618,10 +681,57 @@ def _analyze_practice_handler(
             [["Error", str(e), ""]],
             error_text,
             error_text,
+            state,
         )
     finally:
-        for path_ in (audio_path, video_path, video):
-            _delete_temp_file(path_)
+        # The staged video must survive so the user can re-score another
+        # question; only derived audio is ephemeral.
+        _delete_temp_file(audio_path)
+
+
+def _persist_practice_report(
+    video: str,
+    audio_path: str,
+    duration: float,
+    question_prompt: str,
+    transcript: str,
+    transcription_display: str,
+    scorecard: Dict[str, Any],
+    review: Dict[str, Any],
+) -> None:
+    """Store the current analysis in SQLite."""
+    db = SessionLocal()
+    try:
+        session = DBSession(title="Practice session")
+        db.add(session)
+        db.flush()
+        video_row = PracticeVideo(
+            session_id=session.id,
+            filename=os.path.basename(video),
+            stored_path=video,
+            audio_path=audio_path,
+            duration_seconds=duration,
+            question_prompt=question_prompt,
+            trash=True,
+        )
+        db.add(video_row)
+        db.flush()
+        db.add(
+            AnalysisReport(
+                video_id=video_row.id,
+                transcript=transcript,
+                report_json=json.dumps(
+                    {
+                        **scorecard,
+                        **review,
+                        "transcript_display": transcription_display,
+                    }
+                ),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
 
 
 def _probe_duration(wav_path: str) -> float:
@@ -685,6 +795,7 @@ def build_gradio_app() -> gr.Blocks:
             )
 
         with gr.Tab("Practice Engine"):
+            analysis_state = gr.State(value=None)
             with gr.Row():
                 with gr.Column(scale=1):
                     video_input = gr.Video(
@@ -741,6 +852,7 @@ def build_gradio_app() -> gr.Blocks:
                     question_input,
                     language_input,
                     fast_mode_practice,
+                    analysis_state,
                 ],
                 outputs=[
                     content_gauge,
@@ -750,7 +862,24 @@ def build_gradio_app() -> gr.Blocks:
                     metrics_table,
                     review_output,
                     transcript_output,
+                    analysis_state,
                 ],
+            )
+
+            # Keep the staged video alive after analysis so the same recording
+            # can be re-scored against a new question. Invalidate the extraction
+            # cache and drop the previous file only when the video changes.
+            video_input.change(
+                _on_video_change,
+                inputs=[video_input, analysis_state],
+                outputs=[analysis_state],
+                queue=False,
+            )
+            video_input.clear(
+                _on_video_clear,
+                inputs=[analysis_state],
+                outputs=[analysis_state],
+                queue=False,
             )
 
         gr.Markdown(FOOTER)
