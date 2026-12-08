@@ -5,7 +5,8 @@ ENV PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive \
     OMP_NUM_THREADS=1 \
     MALLOC_ARENA_MAX=2 \
-    TOKENIZERS_PARALLELISM=false
+    TOKENIZERS_PARALLELISM=false \
+    AUTO_OPEN_BROWSER=false
 
 # Install system dependencies for ffmpeg, OpenCV, MediaPipe, and build tools
 RUN apt-get update && apt-get install -y --no-install-recommends \

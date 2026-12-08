@@ -8,6 +8,7 @@ load_dotenv()
 
 import asyncio
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -117,4 +118,6 @@ app = gr.mount_gradio_app(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("app.main:app", host="0.0.0.0", port=7860)
+    host = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "localhost"
+    port = int(os.getenv("GRADIO_SERVER_PORT") or os.getenv("PORT") or "7860")
+    uvicorn.run("app.main:app", host=host, port=port)

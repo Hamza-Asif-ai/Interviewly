@@ -12,4 +12,5 @@ services:
       - OMP_NUM_THREADS=1
       - MALLOC_ARENA_MAX=2
       - TOKENIZERS_PARALLELISM=false
+      - AUTO_OPEN_BROWSER=false
     restart: unless-stopped

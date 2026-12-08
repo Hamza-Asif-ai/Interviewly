@@ -71,7 +71,7 @@ Generic question banks don't prepare anyone for a specific role at a specific co
 | PDF Export | fpdf2 with a DejaVu Unicode font when available, Arabic shaping and RTL display |
 | Deployment | Docker + docker-compose, one-command deploy on Render |
 | Language | Python 3.11 |
-| Notebook | Jupyter (`Interviewly_Demo.ipynb`) |
+| Notebook | Jupyter (`notebooks/Interviewly_Demo.ipynb`) |
 
 ---
 
@@ -230,7 +230,7 @@ The Prep Engine's biggest risk is a confident, fabricated answer. Several layers
 | Guide reduction | `PREP_SYSTEM_PROMPT` + demo guide fixtures | 5 technical + 3 behavioral questions, STAR answers ≤3 sentences |
 | Fallback loader | `load_fallback_guide()` on the checked-in JSON | Returns a complete, validated 5+3+5+5 guide instantly |
 | PDF export sanitization | Unicode-heavy LLM output through `sanitize_pdf_text()` | Renders safely in fpdf2's latin-1 core fonts |
-| End-to-end pipeline | `Interviewly_Demo.ipynb`, plus a live `/prep/generate` call | CV → Prep Guide → Scorecard using the same functions the API calls |
+| End-to-end pipeline | `notebooks/Interviewly_Demo.ipynb`, plus a live `/prep/generate` call | CV → Prep Guide → Scorecard using the same functions the API calls |
 
 Run the suite with:
 ```bash
@@ -291,7 +291,7 @@ Configure your key — grab a free Gemini API key at [aistudio.google.com](https
 ```bash
 python run.py
 # or
-uvicorn app.main:app --host 0.0.0.0 --port 7860
+uvicorn app.main:app --host localhost --port 7860
 ```
 
 Open **http://localhost:7860** for the Gradio UI, or call the REST API:
@@ -328,7 +328,8 @@ interviewly/
 ├── Dockerfile                      # ffmpeg + OpenCV system deps, pinned setuptools
 ├── docker-compose.yml
 ├── .env.example                    # Copy to .env / set as Render env vars
-├── Interviewly_Demo.ipynb          # Notebook walkthrough of the full pipeline
+├── notebooks/
+│   └── Interviewly_Demo.ipynb      # Notebook walkthrough of the full pipeline
 ├── conftest.py
 ├── tests/
 │   ├── test_prep.py                # CV parsing, chunking, prompts, demo guide, PDF
