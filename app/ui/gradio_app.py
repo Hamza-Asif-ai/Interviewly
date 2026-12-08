@@ -53,14 +53,14 @@ NO_SPEECH_MESSAGE = (
     f"{MIN_TRANSCRIPT_WORDS} words. Record again with clear audio and retry."
 )
 FOOTER = (
-    "**Privacy:** Uploaded CVs are staged briefly on this server and deleted as "
-    "soon as processing finishes or fails. Practice videos are kept for your active "
-    "session so you can re-score the same recording against a different question; "
-    "they are deleted when you clear or replace the video, or when retention "
-    "cleanup expires them. The text extracted from your uploaded CV, the transcript "
-    "and the text you paste are sent to the configured LLM provider for scoring and "
-    "guide generation. Scorecards, transcripts and guides are retained in SQLite "
-    "and PDFs until the configured retention window expires."
+    "**Privacy:** Uploaded CVs and practice videos are kept for your active session "
+    "so you can iterate on the job description and company overview, or re-score the "
+    "same recording against a different question, without re-uploading. They are "
+    "deleted when you clear or replace an upload, or when retention cleanup expires "
+    "them. The text extracted from your uploaded CV, the transcript and the text you "
+    "paste are sent to the configured LLM provider for scoring and guide generation. "
+    "Scorecards, transcripts and guides are retained in SQLite and PDFs until the "
+    "configured retention window expires."
 )
 
 
@@ -123,6 +123,60 @@ def _on_video_change(new_video: str | None, state: Any) -> Dict[str, Any] | None
 def _on_video_clear(state: Any) -> None:
     """Drop the cache and delete the staged video when the user clears it."""
     _discard_staged_video(state)
+    return None
+
+
+def _cv_identity(path: str | None) -> str | None:
+    """Return a stable identity for a staged CV (path + size + mtime)."""
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}"
+
+
+def _cv_cache_matches(state: Any, cv_file: str | None) -> bool:
+    """Whether the cached CV text can be reused for this request."""
+    if not isinstance(state, dict) or not state.get("cv_text"):
+        return False
+    identity = _cv_identity(cv_file)
+    if identity is not None:
+        return state.get("identity") == identity
+    # The staged file may have been expired by retention cleanup while the
+    # session cache still holds the extracted text for the same upload path.
+    return bool(cv_file) and os.path.abspath(cv_file) == state.get("cv_path")
+
+
+def _discard_staged_cv(state: Any) -> None:
+    """Delete the staged CV referenced by a State payload, if any."""
+    if isinstance(state, dict):
+        _delete_temp_file(state.get("cv_path"))
+
+
+def _on_cv_change(new_cv: str | None, state: Any) -> Dict[str, Any] | None:
+    """Invalidate the cache and remove the previous staged CV on replacement."""
+    previous = state.get("cv_path") if isinstance(state, dict) else None
+    new_abs = os.path.abspath(new_cv) if new_cv else None
+    if previous and os.path.abspath(previous) != new_abs:
+        _delete_temp_file(previous)
+        state = None
+    if new_cv and os.path.exists(new_cv):
+        identity = _cv_identity(new_cv)
+        if (
+            isinstance(state, dict)
+            and state.get("identity") == identity
+            and state.get("cv_text")
+        ):
+            return state
+        return {"cv_path": new_abs, "identity": identity}
+    return None
+
+
+def _on_cv_clear(state: Any) -> None:
+    """Drop the cache and delete the staged CV when the user clears it."""
+    _discard_staged_cv(state)
     return None
 
 
@@ -234,10 +288,12 @@ def _generate_prep_handler(
     job_description: str,
     company_overview: str,
     fast_mode: bool = False,
+    state: Any = None,
 ):
-    """Generate a prep guide and return markdown output and a PDF download path."""
+    """Generate a prep guide and return markdown, a PDF path and the CV cache."""
     import traceback
 
+    cv_state = state if isinstance(state, dict) else None
     try:
         if fast_mode:
             logger.info("Prep Engine: Fast Mode ON - serving cached fallback guide.")
@@ -247,23 +303,45 @@ def _generate_prep_handler(
                 pdf_path = build_prep_guide_pdf(guide, settings.pdf_dir, demo=True)
             except Exception as exc:  # pragma: no cover - never fail the guide over PDF
                 logger.warning("PDF export failed in Fast Mode: %s", exc)
-            return _guide_to_markdown(guide), pdf_path
+            if cv_file and os.path.exists(cv_file) and cv_state is None:
+                cv_state = {
+                    "cv_path": os.path.abspath(cv_file),
+                    "identity": _cv_identity(cv_file),
+                }
+            return _guide_to_markdown(guide), pdf_path, cv_state
 
-        if cv_file is None or not os.path.exists(cv_file):
+        if cv_file is None:
+            raise gr.Error("Please upload a CV file (PDF, DOCX or TXT).")
+        if isinstance(cv_state, dict):
+            previous = cv_state.get("cv_path")
+            if previous and os.path.abspath(previous) != os.path.abspath(cv_file):
+                _delete_temp_file(previous)
+        cached = _cv_cache_matches(state, cv_file)
+        if not cached and not os.path.exists(cv_file):
             raise gr.Error("Please upload a CV file (PDF, DOCX or TXT).")
         if not job_description.strip():
             raise gr.Error("Please paste the target job description.")
 
-        try:
-            cv_text = extract_text_from_file(cv_file)
-        except CVParseError as exc:
-            raise gr.Error(f"Could not parse CV: {exc}") from exc
-        except Exception as exc:
-            logger.error("Unexpected CV parse failure: %s", traceback.format_exc())
-            raise gr.Error(
-                "Could not parse CV. Please check the file is a valid PDF, DOCX "
-                "or TXT document and try again."
-            ) from exc
+        if cached:
+            logger.info("Prep Engine: reusing cached CV text for this upload.")
+            cv_text = state["cv_text"]
+            cv_state = state
+        else:
+            try:
+                cv_text = extract_text_from_file(cv_file)
+            except CVParseError as exc:
+                raise gr.Error(f"Could not parse CV: {exc}") from exc
+            except Exception as exc:
+                logger.error("Unexpected CV parse failure: %s", traceback.format_exc())
+                raise gr.Error(
+                    "Could not parse CV. Please check the file is a valid PDF, DOCX "
+                    "or TXT document and try again."
+                ) from exc
+            cv_state = {
+                "cv_path": os.path.abspath(cv_file),
+                "identity": _cv_identity(cv_file),
+                "cv_text": cv_text,
+            }
 
         if len(cv_text) > settings.max_input_chars:
             raise gr.Error(
@@ -342,7 +420,7 @@ def _generate_prep_handler(
             logger.info("Prep guide PDF saved to: %s", pdf_path)
         except Exception as exc:  # pragma: no cover - never fail the guide over PDF
             logger.warning("PDF export failed; continuing without download: %s", exc)
-        return _guide_to_markdown(guide), pdf_path
+        return _guide_to_markdown(guide), pdf_path, cv_state
     except gr.Error:
         raise
     except PrepGuideError as exc:
@@ -350,7 +428,7 @@ def _generate_prep_handler(
         logger.warning("Prep generation unavailable: %s", traceback.format_exc())
         user_message = getattr(exc, "user_message", None)
         if user_message:
-            return f"Error: {user_message}", None
+            return f"Error: {user_message}", None, cv_state
         raise gr.Error(
             "Prep guide generation is unavailable. Retry later, or enable Fast Mode "
             "for a clearly labelled demo."
@@ -358,9 +436,7 @@ def _generate_prep_handler(
     except Exception as e:  # pragma: no cover
         traceback.print_exc()
         logger.error("Prep generation failed: %s", traceback.format_exc())
-        return f"Error: {str(e)}", None
-    finally:
-        _delete_temp_file(cv_file)
+        return f"Error: {str(e)}", None, cv_state
 
 
 # --------------------------------------------------------------------------- #
@@ -756,6 +832,7 @@ def build_gradio_app() -> gr.Blocks:
         )
 
         with gr.Tab("Prep Engine"):
+            cv_state = gr.State(value=None)
             with gr.Row():
                 with gr.Column(scale=1):
                     cv_file = gr.File(
@@ -790,8 +867,25 @@ def build_gradio_app() -> gr.Blocks:
 
             generate_btn.click(
                 _generate_prep_handler,
-                inputs=[cv_file, job_desc, company_overview, fast_mode_prep],
-                outputs=[guide_output, download_pdf],
+                inputs=[cv_file, job_desc, company_overview, fast_mode_prep, cv_state],
+                outputs=[guide_output, download_pdf, cv_state],
+            )
+
+            # Keep the staged CV alive after generation so the user can iterate on
+            # the job description and company overview without re-uploading. The
+            # cache is invalidated and the previous file removed only on replace,
+            # while an explicit clear drops both the cache and the staged file.
+            cv_file.change(
+                _on_cv_change,
+                inputs=[cv_file, cv_state],
+                outputs=[cv_state],
+                queue=False,
+            )
+            cv_file.clear(
+                _on_cv_clear,
+                inputs=[cv_state],
+                outputs=[cv_state],
+                queue=False,
             )
 
         with gr.Tab("Practice Engine"):

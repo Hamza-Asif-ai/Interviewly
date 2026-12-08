@@ -375,17 +375,24 @@ class TestItem6Privacy:
         pdf_export.build_prep_guide_pdf(guide, str(tmp_path))
         assert not stale.exists()
 
-    def test_fast_mode_and_validation_errors_delete_uploads(self, monkeypatch, tmp_path) -> None:
+    def test_fast_mode_and_validation_errors_preserve_uploads(self, monkeypatch, tmp_path) -> None:
         cv = tmp_path / "cv.txt"
         cv.write_text("CV", encoding="utf-8")
         monkeypatch.setattr(gradio_app, "build_prep_guide_pdf", lambda *a, **k: None)
         gradio_app._generate_prep_handler(str(cv), "JD", "", True)
-        assert not cv.exists()
+        # The staged CV survives Fast Mode so it can be used for a real run.
+        assert cv.exists()
 
         cv2 = tmp_path / "cv2.txt"
         cv2.write_text("CV", encoding="utf-8")
         with pytest.raises(gr.Error, match="job description"):
             gradio_app._generate_prep_handler(str(cv2), "", "", False)
+        # Validation failures no longer delete the upload; only an explicit
+        # clear (or replacement/retention) removes it.
+        assert cv2.exists()
+
+        # An explicit clear drops the staged file.
+        gradio_app._on_cv_clear({"cv_path": str(cv2)})
         assert not cv2.exists()
 
         video = tmp_path / "demo.mp4"
