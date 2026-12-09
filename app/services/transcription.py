@@ -1,4 +1,4 @@
-"""Speech-to-text: local faster-whisper with fallback to the hosted Whisper API."""
+"""Speech-to-text: Groq-hosted Whisper with fallback to the OpenAI-compatible API."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict
+
+from groq import Groq
 
 from ..config import settings
 from .timing import StepTimeoutError, run_with_timeout, step_budget
@@ -72,7 +74,8 @@ def normalize_transcription(value: Any) -> TranscriptionResult:
 # returned from the wrapper.
 _LOCAL_CONFIDENCE = 0.0
 
-_WHISPER_MODEL = None
+# Groq client is created lazily so importing this module never requires a key.
+_GROQ_CLIENT: Groq | None = None
 
 _FFMPEG_EXE: str | None = None
 
@@ -219,29 +222,60 @@ def extract_audio_from_video(video_path: str, target_wav: str) -> str:
     return target_wav
 
 
-def _whisper_model_size() -> str:
-    """Pick the configured model, defaulting to base for the CPU budget."""
-    configured = (settings.whisper_model or "base").strip().lower()
-    return configured if configured in ("tiny", "base", "small") else "base"
+def _groq_whisper_model() -> str:
+    """Return the Groq Whisper model id (turbo is the fast, cheap default)."""
+    configured = (os.environ.get("GROQ_WHISPER_MODEL") or "").strip()
+    return configured or "whisper-large-v3-turbo"
 
 
-def load_whisper_model():
-    """Load the int8 faster-whisper model once, normally at server startup."""
-    global _WHISPER_MODEL
-    if _WHISPER_MODEL is None:
-        from faster_whisper import WhisperModel
-
-        size = _whisper_model_size()
-        started = time.time()
-        logger.info("Starting Whisper model load (%s, int8, CPU)...", size)
-        _WHISPER_MODEL = WhisperModel(size, device="cpu", compute_type="int8")
-        logger.info("Whisper model load finished in %.2fs", time.time() - started)
-    return _WHISPER_MODEL
+def _get_groq_client() -> Groq:
+    """Return a process-wide Groq client, created on first use."""
+    global _GROQ_CLIENT
+    if _GROQ_CLIENT is None:
+        client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+        _GROQ_CLIENT = client
+    return _GROQ_CLIENT
 
 
-def _load_local_model():
-    """Return the process-wide model (preloaded in the FastAPI lifespan)."""
-    return load_whisper_model()
+class _GroqTranscriber:
+    """Drop-in ``WhisperModel`` replacement backed by the Groq Whisper API.
+
+    ``transcribe`` mirrors the subset of the faster-whisper signature that the
+    pipeline used, so callers keep the same ``(text, language, segments)``
+    contract. ``response_format="verbose_json"`` is required so the API returns
+    segment timestamps and the confidence fields used downstream.
+    """
+
+    def transcribe(self, audio_path: str, **kwargs: Any) -> Dict[str, Any]:
+        language = str(kwargs.get("language") or "").strip()
+        prompt = str(
+            kwargs.get("initial_prompt") or kwargs.get("prompt") or ""
+        ).strip()
+        request: Dict[str, Any] = {
+            "model": _groq_whisper_model(),
+            "response_format": "verbose_json",
+            "temperature": float(kwargs.get("temperature", 0.0) or 0.0),
+        }
+        if language:
+            request["language"] = language
+        if prompt:
+            request["prompt"] = prompt
+        with open(audio_path, "rb") as audio_file:
+            response = _get_groq_client().audio.transcriptions.create(
+                file=(os.path.basename(audio_path), audio_file),
+                **request,
+            )
+        segments = getattr(response, "segments", None) or []
+        return {
+            "text": getattr(response, "text", "") or "",
+            "language": getattr(response, "language", "") or language,
+            "segments": segments,
+        }
+
+
+def _load_local_model() -> _GroqTranscriber:
+    """Return the Groq-backed transcriber (name kept for API compatibility)."""
+    return _GroqTranscriber()
 
 
 def _bundled_ffmpeg_name() -> str:
@@ -271,11 +305,20 @@ def _ensure_ffmpeg_on_path() -> None:
         logger.debug("Could not stage bundled ffmpeg: %s", exc)
 
 
+def _segment_field(segment: Any, name: str, default: Any = None) -> Any:
+    """Read a field from either a dict segment or an object segment."""
+    if isinstance(segment, dict):
+        return segment.get(name, default)
+    return getattr(segment, name, default)
+
+
 def _segment_confidence(segments: Any) -> tuple[str, float]:
     """Join segment text and derive a 0-1 confidence from log-probabilities.
 
-    faster-whisper exposes ``avg_logprob`` (log probability of the segment) and
-    ``no_speech_prob``. We convert both into probabilities and average them so
+    Groq's verbose_json response (and faster-whisper before it) exposes
+    ``avg_logprob`` (log probability of the segment) and ``no_speech_prob``.
+    Groq returns segments as plain dicts, so fields are read from dicts and
+    objects alike. We convert both into probabilities and average them so
     clarity can reflect what the recogniser actually heard. Any engine that
     does not expose these fields yields 0.0 ("unavailable").
     """
@@ -283,16 +326,16 @@ def _segment_confidence(segments: Any) -> tuple[str, float]:
 
     parts: list[str] = []
     probs: list[float] = []
-    for segment in segments:
-        parts.append(getattr(segment, "text", "") or "")
-        avg_logprob = getattr(segment, "avg_logprob", None)
+    for segment in segments or []:
+        parts.append(_segment_field(segment, "text", "") or "")
+        avg_logprob = _segment_field(segment, "avg_logprob")
         if avg_logprob is not None:
             try:
                 logprob = max(-5.0, min(0.0, float(avg_logprob)))
                 probs.append(math.exp(logprob))
             except (TypeError, ValueError):
                 pass
-        no_speech = getattr(segment, "no_speech_prob", None)
+        no_speech = _segment_field(segment, "no_speech_prob")
         if no_speech is not None:
             try:
                 probs.append(1.0 - max(0.0, min(1.0, float(no_speech))))
@@ -305,14 +348,14 @@ def _segment_confidence(segments: Any) -> tuple[str, float]:
 def _transcribe_local_detailed(
     audio_path: str, language: str | None = None
 ) -> tuple[str, str, float]:
-    """Transcribe with faster-whisper and return (text, language, confidence)."""
+    """Transcribe with Groq and return (text, language, confidence)."""
     _ensure_ffmpeg_on_path()
     model = _load_local_model()
     lang = (language or settings.whisper_lang or "").strip()
     kwargs: Dict[str, Any] = {"language": lang} if lang else {}
-    # A small beam keeps domain terms accurate; the initial prompt biases the
-    # decoder toward interview vocabulary and proper nouns. Disabling
-    # condition_on_previous_text stops hallucination loops on long clips.
+    # The initial prompt biases the model toward interview vocabulary and
+    # proper nouns. The legacy beam/conditioning hints are accepted (and
+    # ignored) by the Groq transcriber so existing callers keep working.
     kwargs.update(
         {
             "beam_size": settings.whisper_beam_size,
@@ -325,20 +368,22 @@ def _transcribe_local_detailed(
     raw = model.transcribe(audio_path, **kwargs)
     confidence = 0.0
     if isinstance(raw, tuple):
-        # faster-whisper returns (segment_iterator, transcription_info).
+        # Some engines return (segment_iterator, transcription_info).
         segments, info = raw[0], raw[1]
         text, confidence = _segment_confidence(segments)
         detected = (getattr(info, "language", "") or lang or "").strip()
     else:
-        text = ((raw or {}).get("text") or "").strip()
-        detected = ((raw or {}).get("language") or lang or "").strip()
+        data = raw or {}
+        text = (data.get("text") or "").strip()
+        detected = (data.get("language") or lang or "").strip()
+        _, confidence = _segment_confidence(data.get("segments") or [])
     global _LOCAL_CONFIDENCE
     _LOCAL_CONFIDENCE = confidence
     return text, detected, confidence
 
 
 def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str, str]:
-    """Transcribe with faster-whisper and return (text, detected language)."""
+    """Transcribe with Groq and return (text, detected language)."""
     text, detected, confidence = _transcribe_local_detailed(audio_path, language)
     global _LOCAL_CONFIDENCE
     _LOCAL_CONFIDENCE = confidence
