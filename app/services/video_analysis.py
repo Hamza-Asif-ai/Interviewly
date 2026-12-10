@@ -182,7 +182,9 @@ def _unavailable() -> Dict[str, Any]:
     }
 
 
-def analyze_video(video_path: str) -> Dict[str, Any]:
+def _analyze_video_impl(
+    video_path: str, *, force_sequential: bool = False
+) -> Dict[str, Any]:
     """Analyse a practice video and produce visual-performance metrics.
 
     Sampling adapts to the video duration (~0.5-2 FPS, bounded total frames)
@@ -261,7 +263,7 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
     try:
         index = 0
         samples = 0
-        use_seek = True
+        use_seek = not force_sequential
         while samples < target_frames and (frame_count <= 0 or index < frame_count):
             if time.time() >= deadline:
                 raise StepTimeoutError(
@@ -364,3 +366,127 @@ def analyze_video(video_path: str) -> Dict[str, Any]:
         "duration_seconds": round(duration, 2),
         "analysis_available": True,
     }
+
+
+def _remove_file(path: str | None) -> None:
+    """Best-effort removal of a temporary file."""
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError as exc:
+        logger.warning("Could not remove temporary video %s: %s", path, exc)
+
+
+def _transcode_to_mp4(video_path: str) -> str | None:
+    """Transcode a video to a temporary H.264 MP4 for reliable frame seeking.
+
+    Browser webcam recordings (``.webm``) frequently report an unknown frame
+    count and a zero FPS, which makes OpenCV's ``CAP_PROP_POS_FRAMES`` seeking
+    return only the first frame. Normalising to MP4 restores accurate frame
+    count, FPS and seeking across the full recording. Returns the temporary
+    path, or ``None`` if ffmpeg is unavailable or the transcode fails.
+    """
+    import subprocess
+    import tempfile
+
+    try:
+        from .transcription import _get_ffmpeg_exe
+
+        ffmpeg_exe = _get_ffmpeg_exe()
+    except Exception as exc:  # noqa: BLE001 - ffmpeg is optional for analysis
+        logger.warning("ffmpeg unavailable for video normalization (%s).", exc)
+        return None
+    if not ffmpeg_exe:
+        logger.warning("ffmpeg unavailable for video normalization.")
+        return None
+
+    fd, temp_path = tempfile.mkstemp(suffix=".mp4")
+    os.close(fd)
+    command = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        video_path,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        temp_path,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except Exception as exc:  # noqa: BLE001 - fall back on any transcode failure
+        logger.warning("ffmpeg video normalization failed (%s).", exc)
+        _remove_file(temp_path)
+        return None
+    if result.returncode != 0:
+        logger.warning(
+            "ffmpeg video normalization failed (rc=%s): %s",
+            result.returncode,
+            (result.stderr or "")[-500:],
+        )
+        _remove_file(temp_path)
+        return None
+    logger.info("Normalized video to temporary MP4 for analysis: %s", temp_path)
+    return temp_path
+
+
+def _needs_normalization(video_path: str) -> bool:
+    """Whether the video should be transcoded before frame extraction.
+
+    Triggers for browser ``.webm`` recordings or when OpenCV reports an
+    unusable frame count (<= 2) or FPS (<= 0).
+    """
+    if video_path.lower().endswith(".webm"):
+        return True
+    try:
+        import cv2
+    except ImportError:
+        return False
+    try:
+        probe = cv2.VideoCapture(video_path)
+    except Exception:  # noqa: BLE001 - let the analyzer report open failures
+        return False
+    try:
+        fps = float(probe.get(cv2.CAP_PROP_FPS))
+        frame_count = int(probe.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        probe.release()
+    return frame_count <= 2 or not (fps > 0)
+
+
+def analyze_video(video_path: str) -> dict[str, Any]:
+    """Analyse a practice video, normalising browser recordings as needed.
+
+    ``.webm`` webcam captures (and files whose frame count/FPS are unusable)
+    are transcoded to a temporary MP4 so frame seeking spans the whole
+    recording. The temporary file is always removed afterwards, and if ffmpeg
+    fails the analyzer falls back to sequential frame reads.
+    """
+    if not os.path.exists(video_path):
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+
+    force_sequential = False
+    temp_mp4: str | None = None
+    if _needs_normalization(video_path):
+        temp_mp4 = _transcode_to_mp4(video_path)
+        if temp_mp4:
+            video_path = temp_mp4
+        else:
+            logger.warning(
+                "Video normalization failed; using sequential frame reads."
+            )
+            force_sequential = True
+
+    try:
+        return _analyze_video_impl(
+            video_path, force_sequential=force_sequential
+        )
+    finally:
+        _remove_file(temp_mp4)

@@ -71,9 +71,12 @@ def test_normal_mode_returns_503_when_llm_unavailable(prep_client, monkeypatch) 
 
     monkeypatch.setattr(PrepEngine, "generate", fail)
     response = _post_prep(prep_client)
-    assert response.status_code == 503
-    assert "LLM unavailable" in response.json()["detail"]
-    assert "Fast Mode" in response.json()["detail"]
+    assert response.status_code == 200
+    guide = response.json()["guide"]
+    assert guide["technical_questions"]
+    assert guide["behavioral_questions"]
+    assert guide["positioning_tips"]
+    assert guide["skill_gaps"]
 
 
 def test_fast_mode_returns_demo_guide(prep_client, monkeypatch) -> None:

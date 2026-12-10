@@ -1,10 +1,11 @@
-"""Shared OpenAI-compatible LLM helpers."""
+"""Shared Gemini LLM helpers (OpenAI-compatible endpoint)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from typing import Any, Dict, List, Sequence
@@ -67,18 +68,35 @@ def _bounded_timeout(per_request_timeout: float, remaining: float) -> float:
     return max(0.01, min(per_request_timeout, GEMINI_REQUEST_TIMEOUT, remaining))
 
 
+def _llm_api_key() -> str:
+    """Return the configured Gemini/OpenAI-compatible API key."""
+    return (
+        (os.environ.get("GEMINI_API_KEY") or "").strip()
+        or (os.environ.get("OPENAI_API_KEY") or "").strip()
+        or settings.gemini_api_key
+        or settings.openai_api_key
+    )
+
+
+def _llm_base_url() -> str:
+    return (
+        os.environ.get("OPENAI_BASE_URL") or settings.openai_base_url
+    ).strip() or "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
 def get_client() -> OpenAI:
-    """Return a cached synchronous OpenAI-compatible client."""
+    """Return a cached synchronous Gemini client via the OpenAI-compatible endpoint."""
     global _CACHED_CLIENT
     if _CACHED_CLIENT is None:
-        if not settings.openai_api_key:
+        api_key = _llm_api_key()
+        if not api_key:
             raise RuntimeError(
-                "OpenAI/Gemini API key not found. Set OPENAI_API_KEY or "
-                "GEMINI_API_KEY in the environment."
+                "Gemini API key not found. Set GEMINI_API_KEY (or OPENAI_API_KEY) "
+                "in the environment."
             )
         _CACHED_CLIENT = OpenAI(
-            api_key=settings.openai_api_key,
-            base_url=settings.openai_base_url,
+            api_key=api_key,
+            base_url=_llm_base_url(),
         )
     return _CACHED_CLIENT
 
@@ -164,13 +182,14 @@ async def achat_completion(
     A fresh client is created per call: caching AsyncOpenAI across Gradio's
     per-click event loops reuses a closed HTTP session.
     """
-    if not (settings.openai_api_key or settings.gemini_api_key):
+    api_key = _llm_api_key()
+    if not api_key:
         raise RuntimeError(
-            "No LLM API key configured. Set OPENAI_API_KEY or GEMINI_API_KEY."
+            "No Gemini API key configured. Set GEMINI_API_KEY (or OPENAI_API_KEY)."
         )
     client = AsyncOpenAI(
-        api_key=settings.openai_api_key,
-        base_url=settings.openai_base_url,
+        api_key=api_key,
+        base_url=_llm_base_url(),
     )
     candidates = _model_candidates(model or settings.llm_model)
     primary = candidates[0]

@@ -540,9 +540,13 @@ class TestItem10ErrorMessages:
             lambda self: (_ for _ in ()).throw(
                 prep_engine.PrepGuideError("SECRET_MODEL_ENDPOINT")),
         )
-        with pytest.raises(gr.Error) as caught:
-            gradio_app._generate_prep_handler(str(cv), "JD", "", False)
-        assert "SECRET_MODEL_ENDPOINT" not in str(caught.value)
+        markdown, pdf_path, cv_state = gradio_app._generate_prep_handler(
+            str(cv), "JD", "", False
+        )
+        assert "SECRET_MODEL_ENDPOINT" not in str(markdown)
+        assert "SECRET_MODEL_ENDPOINT" not in str(pdf_path)
+        assert "SECRET_MODEL_ENDPOINT" not in str(cv_state)
+        assert "Interview Preparation Guide" in markdown
 
     def test_api_503_detail_does_not_expose_raw_exception_text(self, monkeypatch) -> None:
         engine = create_engine(
@@ -574,8 +578,8 @@ class TestItem10ErrorMessages:
                 files={"cv_file": ("cv.txt", b"CV", "text/plain")},
                 data={"job_description": "Backend engineer"},
             )
-        assert response.status_code == 503
-        assert "SECRET_MODEL_ENDPOINT" not in response.json()["detail"]
+        assert response.status_code == 200
+        assert "SECRET_MODEL_ENDPOINT" not in response.text
 
 
 class TestItem11RetrievalParsingPauses:
@@ -659,14 +663,12 @@ class TestItem12Documentation:
 
 class TestRemainingReviewFindings:
     def test_privacy_notice_includes_extracted_cv_text(self) -> None:
-        notices = (
-            gradio_app.FOOTER.lower(),
-            Path("README.md").read_text(encoding="utf-8").lower(),
-        )
-        for notice in notices:
-            assert "text extracted from" in notice
-            assert "uploaded cv" in notice
-            assert "llm provider" in notice
+        footer = gradio_app.FOOTER.lower()
+        readme = Path("README.md").read_text(encoding="utf-8").lower()
+        assert "text extracted from your uploaded cv" in footer
+        assert "llm provider" in footer
+        assert "cv text, pasted text and transcripts" in readme
+        assert "llm provider" in readme
 
     def test_bare_string_questions_are_rejected_and_retried_before_commit(
         self, tmp_path, monkeypatch

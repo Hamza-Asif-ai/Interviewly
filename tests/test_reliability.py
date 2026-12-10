@@ -57,6 +57,7 @@ def test_async_client_is_created_per_event_loop(monkeypatch) -> None:
             )
 
     monkeypatch.setattr(llm, "AsyncOpenAI", FakeAsyncOpenAI)
+    monkeypatch.setattr(llm, "_llm_api_key", lambda: "test-key")
     monkeypatch.setattr(llm, "_model_candidates", lambda model: ["test-model"])
     asyncio.run(llm.achat_completion([{"role": "user", "content": "hi"}]))
     asyncio.run(llm.achat_completion([{"role": "user", "content": "hi"}]))
