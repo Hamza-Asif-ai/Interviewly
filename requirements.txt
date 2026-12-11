@@ -40,7 +40,7 @@ scipy==1.14.1
 
 # Computer vision
 opencv-python==4.10.0.84
-mediapipe>=0.10.30
+mediapipe==0.10.21
 
 # Document parsing
 pdfplumber==0.11.4
