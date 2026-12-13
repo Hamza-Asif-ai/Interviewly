@@ -69,6 +69,7 @@ app = FastAPI(
     lifespan=lifespan,
     root_path=root_path,
 )
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 cors_origins = settings.cors_origins or ["http://localhost:7860"]
 app.add_middleware(
@@ -127,10 +128,6 @@ app = gr.mount_gradio_app(
     root_path=app.root_path,
     max_file_size="100mb",
 )
-
-# Honour X-Forwarded-Proto/Host/For from Render's reverse proxy so Gradio builds
-# https/wss URLs and the request scheme is correct even under Gunicorn.
-app = ProxyHeadersMiddleware(app, trusted_hosts="*")
 
 if __name__ == "__main__":
     import uvicorn
