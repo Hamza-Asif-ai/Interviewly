@@ -125,7 +125,7 @@ app = gr.mount_gradio_app(
     app,
     gradio_app,
     path="/",
-    root_path=app.root_path,
+    root_path="/",
     max_file_size="100mb",
 )
 
