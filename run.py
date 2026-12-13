@@ -23,7 +23,7 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-HOST = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "localhost"
+HOST = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "0.0.0.0"
 PORT = int(os.getenv("GRADIO_SERVER_PORT") or os.getenv("PORT") or "7860")
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
