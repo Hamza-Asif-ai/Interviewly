@@ -823,7 +823,10 @@ def _probe_duration(wav_path: str) -> float:
 def build_gradio_app() -> gr.Blocks:
     """Construct the Gradio Blocks application."""
     with gr.Blocks(
-        title=APP_TITLE, theme=gr.themes.Soft(), delete_cache=(300, 300)
+        title=APP_TITLE,
+        theme=gr.themes.Soft(),
+        delete_cache=(300, 300),
+        ssr_mode=False,
     ) as demo:
         gr.Markdown(f"# {APP_TITLE}")
         gr.Markdown(
