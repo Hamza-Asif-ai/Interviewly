@@ -17,6 +17,7 @@ import gradio as gr
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from .config import settings
 from .database import init_db
@@ -54,11 +55,19 @@ async def lifespan(app: FastAPI):
             pass
 
 
+root_path = (
+    os.getenv("ROOT_PATH")
+    or os.getenv("GRADIO_ROOT_PATH")
+    or os.getenv("X_FORWARDED_PREFIX")
+    or ""
+).rstrip("/")
+
 app = FastAPI(
     title="Interviewly API",
     description="AI Interview Buddy & Performance Analyzer",
     version="1.0.0",
     lifespan=lifespan,
+    root_path=root_path,
 )
 
 cors_origins = settings.cors_origins or ["http://localhost:7860"]
@@ -112,12 +121,27 @@ def health() -> dict:
 gradio_app = build_gradio_app()
 gradio_app.queue(default_concurrency_limit=1)
 app = gr.mount_gradio_app(
-    app, gradio_app, path="/", max_file_size="100mb"
+    app,
+    gradio_app,
+    path="/",
+    root_path=app.root_path,
+    max_file_size="100mb",
 )
+
+# Honour X-Forwarded-Proto/Host/For from Render's reverse proxy so Gradio builds
+# https/wss URLs and the request scheme is correct even under Gunicorn.
+app = ProxyHeadersMiddleware(app, trusted_hosts="*")
 
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "localhost"
+    host = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "0.0.0.0"
     port = int(os.getenv("GRADIO_SERVER_PORT") or os.getenv("PORT") or "7860")
-    uvicorn.run("app.main:app", host=host, port=port)
+    uvicorn.run(
+        "app.main:app",
+        host=host,
+        port=port,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        root_path=root_path,
+    )
