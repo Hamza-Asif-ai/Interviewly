@@ -10,6 +10,7 @@ import re
 import time
 from typing import Any, Dict, List, Sequence
 
+import httpx
 from openai import AsyncOpenAI, OpenAI
 
 from ..config import settings
@@ -18,6 +19,22 @@ logger = logging.getLogger(__name__)
 
 # Gemini requests must never be allowed to hang past this hard limit.
 GEMINI_REQUEST_TIMEOUT = 30.0
+
+# Hard ceiling applied at the HTTP-client level so a stalled connection or
+# slow first byte can never leave a request (and the UI spinner) hanging.
+# The OpenAI SDK default is 600s with retries, which on Render manifests as an
+# endless "processing..." spinner before our fallback ever runs.
+GEMINI_CONNECT_TIMEOUT = 10.0
+
+
+def _client_timeout() -> httpx.Timeout:
+    """Return the strict HTTP timeout shared by sync and async clients."""
+    read = max(1.0, min(settings.llm_timeout, GEMINI_REQUEST_TIMEOUT))
+    return httpx.Timeout(
+        read,
+        connect=min(GEMINI_CONNECT_TIMEOUT, read),
+    )
+
 
 _CACHED_CLIENT: OpenAI | None = None
 
@@ -97,6 +114,8 @@ def get_client() -> OpenAI:
         _CACHED_CLIENT = OpenAI(
             api_key=api_key,
             base_url=_llm_base_url(),
+            timeout=_client_timeout(),
+            max_retries=0,
         )
     return _CACHED_CLIENT
 
@@ -190,6 +209,8 @@ async def achat_completion(
     client = AsyncOpenAI(
         api_key=api_key,
         base_url=_llm_base_url(),
+        timeout=_client_timeout(),
+        max_retries=0,
     )
     candidates = _model_candidates(model or settings.llm_model)
     primary = candidates[0]
