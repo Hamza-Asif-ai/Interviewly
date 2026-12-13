@@ -14,6 +14,8 @@ from typing import Any, Dict, List
 
 import gradio as gr
 
+os.environ["GRADIO_SSR_MODE"] = "false"
+
 from ..config import settings
 from ..database import SessionLocal
 from ..limits import analysis_slots
@@ -826,7 +828,6 @@ def build_gradio_app() -> gr.Blocks:
         title=APP_TITLE,
         theme=gr.themes.Soft(),
         delete_cache=(300, 300),
-        ssr_mode=False,
     ) as demo:
         gr.Markdown(f"# {APP_TITLE}")
         gr.Markdown(
