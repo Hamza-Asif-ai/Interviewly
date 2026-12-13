@@ -14,8 +14,6 @@ from typing import Any, Dict, List
 
 import gradio as gr
 
-os.environ["GRADIO_SSR_MODE"] = "false"
-
 from ..config import settings
 from ..database import SessionLocal
 from ..limits import analysis_slots

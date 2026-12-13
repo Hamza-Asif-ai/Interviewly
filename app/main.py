@@ -127,6 +127,7 @@ app = gr.mount_gradio_app(
     path="/",
     root_path="/",
     max_file_size="100mb",
+    ssr_mode=False,
 )
 
 if __name__ == "__main__":
