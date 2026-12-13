@@ -17,14 +17,13 @@ import gradio as gr
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from .config import settings
 from .database import init_db
 from .limits import analysis_slots, client_ip, is_expensive_request
 from .retention import cleanup_all, retention_loop
 from .routers import practice, prep
-from .ui.gradio_app import build_gradio_app, APP_TITLE
+from .ui.gradio_app import build_gradio_app
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,21 +54,12 @@ async def lifespan(app: FastAPI):
             pass
 
 
-root_path = (
-    os.getenv("ROOT_PATH")
-    or os.getenv("GRADIO_ROOT_PATH")
-    or os.getenv("X_FORWARDED_PREFIX")
-    or ""
-).rstrip("/")
-
 app = FastAPI(
     title="Interviewly API",
     description="AI Interview Buddy & Performance Analyzer",
     version="1.0.0",
     lifespan=lifespan,
-    root_path=root_path,
 )
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 cors_origins = settings.cors_origins or ["http://localhost:7860"]
 app.add_middleware(
@@ -125,7 +115,6 @@ app = gr.mount_gradio_app(
     app,
     gradio_app,
     path="/",
-    root_path="/",
     max_file_size="100mb",
     ssr_mode=False,
 )
@@ -133,13 +122,5 @@ app = gr.mount_gradio_app(
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "0.0.0.0"
-    port = int(os.getenv("GRADIO_SERVER_PORT") or os.getenv("PORT") or "7860")
-    uvicorn.run(
-        "app.main:app",
-        host=host,
-        port=port,
-        proxy_headers=True,
-        forwarded_allow_ips="*",
-        root_path=root_path,
-    )
+    port = int(os.environ.get("PORT", "10000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

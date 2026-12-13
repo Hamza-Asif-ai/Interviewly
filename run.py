@@ -16,6 +16,8 @@ import webbrowser
 
 import uvicorn
 
+from app.main import app
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -23,8 +25,8 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-HOST = os.getenv("GRADIO_SERVER_NAME") or os.getenv("HOST") or "0.0.0.0"
-PORT = int(os.getenv("GRADIO_SERVER_PORT") or os.getenv("PORT") or "7860")
+HOST = os.getenv("HOST") or "0.0.0.0"
+PORT = int(os.environ.get("PORT", "10000"))
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -70,10 +72,10 @@ def _start_browser_opener(host: str, port: int) -> None:
 
 
 def main() -> None:
-    """Run the Interviewly server on localhost:7860 with a single worker."""
+    """Run the Interviewly server on 0.0.0.0, honoring the PORT env var."""
     if _should_auto_open(HOST):
         _start_browser_opener(HOST, PORT)
-    uvicorn.run("app.main:app", host=HOST, port=PORT, reload=False, workers=1)
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
 
 
 if __name__ == "__main__":
