@@ -1,10 +1,11 @@
-"""Speech-to-text: Groq-hosted Whisper with fallback to the OpenAI-compatible API."""
+"""Speech-to-text using the Groq Whisper API (cloud-only)."""
 
 from __future__ import annotations
 
 import gc
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict
 
+import httpx
 from groq import Groq
 
 from ..config import settings
@@ -67,12 +69,6 @@ def normalize_transcription(value: Any) -> TranscriptionResult:
         confidence=max(0.0, min(1.0, confidence)),
     )
 
-
-# Side-channel for ASR confidence. ``_transcribe_local`` must keep its public
-# 2-tuple ``(text, language)`` contract (callers and tests patch it), so the
-# confidence produced by the detailed path is published here instead of being
-# returned from the wrapper.
-_LOCAL_CONFIDENCE = 0.0
 
 # Groq client is created lazily so importing this module never requires a key.
 _GROQ_CLIENT: Groq | None = None
@@ -224,85 +220,37 @@ def extract_audio_from_video(video_path: str, target_wav: str) -> str:
 
 def _groq_whisper_model() -> str:
     """Return the Groq Whisper model id (turbo is the fast, cheap default)."""
-    configured = (os.environ.get("GROQ_WHISPER_MODEL") or "").strip()
-    return configured or "whisper-large-v3-turbo"
+    return settings.groq_whisper_model
+
+
+def _groq_http_timeout() -> httpx.Timeout:
+    # Hard client timeout per requirements.
+    connect = 10.0
+    total = 60.0
+    return httpx.Timeout(total, connect=connect)
 
 
 def _get_groq_client() -> Groq:
     """Return a process-wide Groq client, created on first use."""
     global _GROQ_CLIENT
     if _GROQ_CLIENT is None:
-        client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
-        _GROQ_CLIENT = client
+        api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+        if not api_key:
+            raise TranscriptionError(
+                "GROQ_API_KEY is not configured. Set GROQ_API_KEY to enable transcription."
+            )
+        _GROQ_CLIENT = Groq(
+            api_key=api_key,
+            timeout=_groq_http_timeout(),
+            max_retries=int(settings.groq_max_retries),
+        )
     return _GROQ_CLIENT
 
 
-class _GroqTranscriber:
-    """Drop-in ``WhisperModel`` replacement backed by the Groq Whisper API.
-
-    ``transcribe`` mirrors the subset of the faster-whisper signature that the
-    pipeline used, so callers keep the same ``(text, language, segments)``
-    contract. ``response_format="verbose_json"`` is required so the API returns
-    segment timestamps and the confidence fields used downstream.
-    """
-
-    def transcribe(self, audio_path: str, **kwargs: Any) -> Dict[str, Any]:
-        language = str(kwargs.get("language") or "").strip()
-        prompt = str(
-            kwargs.get("initial_prompt") or kwargs.get("prompt") or ""
-        ).strip()
-        request: Dict[str, Any] = {
-            "model": _groq_whisper_model(),
-            "response_format": "verbose_json",
-            "temperature": float(kwargs.get("temperature", 0.0) or 0.0),
-        }
-        if language:
-            request["language"] = language
-        if prompt:
-            request["prompt"] = prompt
-        with open(audio_path, "rb") as audio_file:
-            response = _get_groq_client().audio.transcriptions.create(
-                file=(os.path.basename(audio_path), audio_file),
-                **request,
-            )
-        segments = getattr(response, "segments", None) or []
-        return {
-            "text": getattr(response, "text", "") or "",
-            "language": getattr(response, "language", "") or language,
-            "segments": segments,
-        }
-
-
-def _load_local_model() -> _GroqTranscriber:
-    """Return the Groq-backed transcriber (name kept for API compatibility)."""
-    return _GroqTranscriber()
-
-
-def _bundled_ffmpeg_name() -> str:
-    return "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-
-
-def _ensure_ffmpeg_on_path() -> None:
-    """Stage the bundled ffmpeg binary for any subprocess-based audio consumer."""
-    if shutil.which("ffmpeg"):
-        return
-    try:
-        import imageio_ffmpeg
-
-        bundled = imageio_ffmpeg.get_ffmpeg_exe()
-        staging_dir = Path(settings.upload_dir) / "ffmpeg_bin"
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        staged = staging_dir / _bundled_ffmpeg_name()
-        if not staged.exists():
-            shutil.copyfile(bundled, staged)
-        os.chmod(staged, 0o755)
-
-        os.environ["AUDIO_TOOLS_FFMPEG"] = str(staged)
-        bindir = str(staging_dir)
-        if bindir not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
-    except Exception as exc:  # pragma: no cover
-        logger.debug("Could not stage bundled ffmpeg: %s", exc)
+def reset_groq_client() -> None:
+    """Reset the cached Groq client (used by tests)."""
+    global _GROQ_CLIENT
+    _GROQ_CLIENT = None
 
 
 def _segment_field(segment: Any, name: str, default: Any = None) -> Any:
@@ -312,18 +260,82 @@ def _segment_field(segment: Any, name: str, default: Any = None) -> Any:
     return getattr(segment, name, default)
 
 
-def _segment_confidence(segments: Any) -> tuple[str, float]:
-    """Join segment text and derive a 0-1 confidence from log-probabilities.
+def _bundled_ffmpeg_name() -> str:
+    return "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
 
-    Groq's verbose_json response (and faster-whisper before it) exposes
-    ``avg_logprob`` (log probability of the segment) and ``no_speech_prob``.
-    Groq returns segments as plain dicts, so fields are read from dicts and
-    objects alike. We convert both into probabilities and average them so
-    clarity can reflect what the recogniser actually heard. Any engine that
-    does not expose these fields yields 0.0 ("unavailable").
+
+def _ensure_ffmpeg_on_path() -> None:
+    """Ensure ffmpeg is discoverable; stage bundled ffmpeg for legacy compatibility."""
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        exe = _get_ffmpeg_exe()
+        # Legacy tests monkeypatch _bundled_ffmpeg_name and expect staging into upload_dir.
+        staging_dir = Path(settings.upload_dir) / "ffmpeg_bin"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged = staging_dir / _bundled_ffmpeg_name()
+        if not staged.exists():
+            # if resolved exe is already the staged path/name, just touch/copy as needed
+            try:
+                if Path(exe).resolve() != staged.resolve():
+                    shutil.copyfile(exe, staged)
+                else:
+                    staged.write_bytes(Path(exe).read_bytes())
+            except Exception:
+                shutil.copyfile(exe, staged)
+    except Exception:
+        # Resolver may fail in tests that patch shutil.which; preserve no-throw behavior.
+        pass
+
+
+class _GroqTranscriber:
+    """Compatibility wrapper exposing the old transcribe(...) shape."""
+
+    def transcribe(self, audio_path: str, **kwargs: Any) -> Dict[str, Any]:
+        return _call_groq_transcription(audio_path, kwargs.get("language"))
+
+
+def _load_local_model() -> Any:
+    """Compatibility shim for tests expecting a local transcriber object."""
+    return _GroqTranscriber()
+
+
+def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str, str]:
+    """Compatibility wrapper: transcribe via Groq and return (text, language).
+
+    Supports legacy tests that monkeypatch ``_load_local_model``/``_ensure_ffmpeg_on_path``.
     """
-    import math
+    _ensure_ffmpeg_on_path()
+    model = _load_local_model()
+    # Legacy test path: fake model with .transcribe(...)
+    if hasattr(model, "transcribe") and model.__class__.__name__ != "_GroqTranscriber":
+        lang = (language or settings.whisper_lang or "").strip()
+        kwargs: Dict[str, Any] = {"language": lang} if lang else {}
+        if settings.whisper_initial_prompt:
+            kwargs["initial_prompt"] = settings.whisper_initial_prompt
+        raw = model.transcribe(audio_path, **kwargs)
+        if isinstance(raw, dict):
+            text = (raw.get("text") or "").strip()
+            detected = (raw.get("language") or lang or "").strip()
+            return text, detected
+        if isinstance(raw, tuple) and len(raw) >= 2:
+            return (raw[0] or "").strip(), (raw[1] or "").strip()
+        return str(raw or "").strip(), lang
 
+    raw = _call_groq_transcription(audio_path, language)
+    text = (raw.get("text") or "").strip()
+    detected = (raw.get("language") or (language or settings.whisper_lang or "") or "").strip()
+    return text, detected
+
+
+def _transcribe_api(audio_path: str, language: str | None = None) -> str:
+    """Compatibility shim: Groq is the only transcription backend."""
+    raw = _call_groq_transcription(audio_path, language)
+    return (raw.get("text") or "").strip()
+
+
+def _segment_confidence(segments: Any) -> tuple[str, float]:
+    """Join segment text and derive a 0-1 confidence from log-probabilities."""
     parts: list[str] = []
     probs: list[float] = []
     for segment in segments or []:
@@ -345,69 +357,45 @@ def _segment_confidence(segments: Any) -> tuple[str, float]:
     return "".join(parts).strip(), max(0.0, min(1.0, confidence))
 
 
-def _transcribe_local_detailed(
-    audio_path: str, language: str | None = None
-) -> tuple[str, str, float]:
-    """Transcribe with Groq and return (text, language, confidence)."""
-    _ensure_ffmpeg_on_path()
-    model = _load_local_model()
+def _call_groq_transcription(audio_path: str, language: str | None = None) -> Dict[str, Any]:
+    """Call Groq Whisper API with a hard per-request timeout. No local Whisper."""
     lang = (language or settings.whisper_lang or "").strip()
-    kwargs: Dict[str, Any] = {"language": lang} if lang else {}
-    # The initial prompt biases the model toward interview vocabulary and
-    # proper nouns. The legacy beam/conditioning hints are accepted (and
-    # ignored) by the Groq transcriber so existing callers keep working.
-    kwargs.update(
-        {
-            "beam_size": settings.whisper_beam_size,
-            "condition_on_previous_text": False,
-            "temperature": 0.0,
-        }
-    )
-    if settings.whisper_initial_prompt:
-        kwargs["initial_prompt"] = settings.whisper_initial_prompt
-    raw = model.transcribe(audio_path, **kwargs)
-    confidence = 0.0
-    if isinstance(raw, tuple):
-        # Some engines return (segment_iterator, transcription_info).
-        segments, info = raw[0], raw[1]
-        text, confidence = _segment_confidence(segments)
-        detected = (getattr(info, "language", "") or lang or "").strip()
-    else:
-        data = raw or {}
-        text = (data.get("text") or "").strip()
-        detected = (data.get("language") or lang or "").strip()
-        _, confidence = _segment_confidence(data.get("segments") or [])
-    global _LOCAL_CONFIDENCE
-    _LOCAL_CONFIDENCE = confidence
-    return text, detected, confidence
+    prompt = (settings.whisper_initial_prompt or "").strip()
+    request: Dict[str, Any] = {
+        "model": _groq_whisper_model(),
+        "response_format": "verbose_json",
+        "temperature": 0.0,
+        "timeout": float(settings.groq_transcription_timeout),
+    }
+    if lang:
+        request["language"] = lang
+    if prompt:
+        request["prompt"] = prompt
 
-
-def _transcribe_local(audio_path: str, language: str | None = None) -> tuple[str, str]:
-    """Transcribe with Groq and return (text, detected language)."""
-    text, detected, confidence = _transcribe_local_detailed(audio_path, language)
-    global _LOCAL_CONFIDENCE
-    _LOCAL_CONFIDENCE = confidence
-    return text, detected
-
-
-def _transcribe_api(audio_path: str, language: str | None = None) -> str:
-    """Transcribe using the OpenAI Whisper API."""
-    from .llm import GEMINI_REQUEST_TIMEOUT, get_client
-
-    client = get_client()
-    lang = (language or settings.whisper_lang or "").strip()
-    kwargs: Dict[str, Any] = {"language": lang} if lang else {}
-    if settings.whisper_initial_prompt:
-        kwargs["prompt"] = settings.whisper_initial_prompt
-    with open(audio_path, "rb") as audio_file:
-        response = client.audio.transcriptions.create(
-            model="whisper-1",
-            file=audio_file,
-            timeout=GEMINI_REQUEST_TIMEOUT,
-            temperature=0.0,
-            **kwargs,
+    audio_file = open(audio_path, "rb")
+    try:
+        logger.info(
+            "Groq transcription request start (model=%s, timeout=%.1fs, file=%s)",
+            request["model"],
+            request["timeout"],
+            os.path.basename(audio_path),
         )
-    return getattr(response, "text", "") or ""
+        response = _get_groq_client().audio.transcriptions.create(
+            file=(os.path.basename(audio_path), audio_file),
+            **request,
+        )
+        logger.info("Groq transcription response received")
+        segments = getattr(response, "segments", None) or []
+        return {
+            "text": getattr(response, "text", "") or "",
+            "language": getattr(response, "language", "") or lang,
+            "segments": segments,
+        }
+    finally:
+        try:
+            audio_file.close()
+        except Exception:
+            pass
 
 
 def translate_to_english(text: str, source_lang: str = "") -> str:
@@ -453,7 +441,7 @@ def urdu_to_english(text: str) -> str:
 def transcribe_audio(
     audio_path: str, language: str | None = None
 ) -> TranscriptionResult:
-    """Transcribe audio and return the original plus a faithful translation.
+    """Transcribe audio with Groq Whisper and return original + optional translation.
 
     Metrics are always computed on ``original`` by callers; ``display_text``
     exists only for content scoring and presentation.
@@ -462,56 +450,42 @@ def transcribe_audio(
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
     start = time.time()
-    logger.info("Starting Whisper transcription pipeline...")
-    text = ""
-    engine_worked = False
-    confidence = 0.0
+    logger.info("Starting Groq transcription pipeline...")
     detected_language = (language or settings.whisper_lang or "").strip()
-    if not settings.whisper_api_enabled:
-        try:
-            global _LOCAL_CONFIDENCE
-            _LOCAL_CONFIDENCE = 0.0
-            text, local_language = run_with_timeout(
-                _transcribe_local,
-                audio_path,
-                language,
-                label="Whisper transcription",
-            )
-            confidence = _LOCAL_CONFIDENCE
-            engine_worked = True
-            detected_language = detected_language or local_language
-            if not text.strip():
-                logger.warning("Local Whisper returned an empty transcript.")
-        except StepTimeoutError:
-            raise
-        except Exception as exc:
-            logger.warning("Local Whisper failed (%s).", exc)
-
-    if not text.strip() and settings.has_llm():
-        try:
-            text = run_with_timeout(
-                _transcribe_api,
-                audio_path,
-                language,
-                label="Whisper API transcription",
-            )
-            engine_worked = True
-            confidence = 0.0
-        except StepTimeoutError:
-            raise
-        except Exception as exc:
-            logger.warning("Whisper API failed (%s).", exc)
-
-    logger.info("Whisper transcription pipeline finished in %.2fs", time.time() - start)
-    if not engine_worked:
-        raise TranscriptionError(
-            "Transcription unavailable: no Whisper model or API could transcribe the audio."
+    confidence = 0.0
+    try:
+        result = run_with_timeout(
+            _transcribe_local,
+            audio_path,
+            language,
+            timeout=settings.groq_transcription_timeout,
+            label="Groq Whisper transcription",
         )
-    text = text.strip()
+        # Support both legacy (text, language) and dict returns.
+        if isinstance(result, dict):
+            text = (result.get("text") or "").strip()
+            detected_language = (result.get("language") or detected_language or "").strip()
+            _, confidence = _segment_confidence(result.get("segments") or [])
+        else:
+            text, detected = result
+            text = (text or "").strip()
+            detected_language = (detected or detected_language or "").strip()
+    except StepTimeoutError:
+        raise
+    except TranscriptionError:
+        raise
+    except NoSpeechError:
+        raise
+    except Exception as exc:
+        logger.exception("Groq transcription failed: %s", exc)
+        raise TranscriptionError(f"Groq transcription failed: {exc}") from exc
+
+    logger.info("Groq transcription pipeline finished in %.2fs", time.time() - start)
+
     if not text:
         raise NoSpeechError(
-            "No speech detected: the working transcription engine returned an "
-            "empty transcript. Check that the audio is not silent."
+            "No speech detected: the transcription service returned an empty transcript. "
+            "Check that the audio is not silent."
         )
 
     translation = ""

@@ -538,7 +538,7 @@ class TestItem10ErrorMessages:
             gradio_app.PrepEngine,
             "generate",
             lambda self: (_ for _ in ()).throw(
-                prep_engine.PrepGuideError("SECRET_MODEL_ENDPOINT")),
+                prep_engine.PrepGuideError("SECRET_MODEL_ENDPOINT", user_message="Safe prep error.")),
         )
         markdown, pdf_path, cv_state = gradio_app._generate_prep_handler(
             str(cv), "JD", "", False
@@ -546,7 +546,7 @@ class TestItem10ErrorMessages:
         assert "SECRET_MODEL_ENDPOINT" not in str(markdown)
         assert "SECRET_MODEL_ENDPOINT" not in str(pdf_path)
         assert "SECRET_MODEL_ENDPOINT" not in str(cv_state)
-        assert "Interview Preparation Guide" in markdown
+        assert "Error: Safe prep error." in markdown
 
     def test_api_503_detail_does_not_expose_raw_exception_text(self, monkeypatch) -> None:
         engine = create_engine(
@@ -578,8 +578,9 @@ class TestItem10ErrorMessages:
                 files={"cv_file": ("cv.txt", b"CV", "text/plain")},
                 data={"job_description": "Backend engineer"},
             )
-        assert response.status_code == 200
+        assert response.status_code == 503
         assert "SECRET_MODEL_ENDPOINT" not in response.text
+        assert "retry" in response.json()["detail"].lower()
 
 
 class TestItem11RetrievalParsingPauses:

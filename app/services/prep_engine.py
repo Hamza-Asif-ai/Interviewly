@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+# Pin CPU threads before any heavy ML import (torch / sentence-transformers /
+# onnxruntime). Render's 0.1 CPU / 512MB instances thrash when each library
+# spawns its own thread pools, so force single-threaded execution up front.
+import os
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 import asyncio
 import gc
 import json
 import logging
-import os
 import re
 import time
 import traceback
@@ -37,13 +44,40 @@ class PrepGuideError(RuntimeError):
         self.user_message = user_message
 
 
+# Lightweight sentence-transformers model that is fast on CPU. Embeddings are
+# L2-normalised so ChromaDB can use cosine similarity consistently.
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+MODEL_KWARGS = {"device": "cpu"}
+ENCODE_KWARGS = {"normalize_embeddings": True, "convert_to_numpy": True}
+
+
 @lru_cache(maxsize=1)
 def get_embedder():
-    """Return the cached phrase-embedding model (loaded exactly once)."""
+    """Return the cached embedding model (loaded exactly once).
+
+    Prefers the ONNX Runtime backend, which is markedly leaner than PyTorch on
+    Render's 0.1 CPU / 512MB instances. If Optimum/ONNX are unavailable the
+    model transparently falls back to the standard PyTorch CPU backend so
+    startup never fails.
+    """
     from sentence_transformers import SentenceTransformer
 
-    logger.info("Loading embedding model 'all-MiniLM-L6-v2' (first call only).")
-    return SentenceTransformer("all-MiniLM-L6-v2")
+    logger.info(
+        "Loading embedding model %r (backend=onnx, device=cpu, first call only).",
+        EMBEDDING_MODEL_NAME,
+    )
+    try:
+        return SentenceTransformer(
+            EMBEDDING_MODEL_NAME,
+            backend="onnx",
+            model_kwargs={"provider": "CPUExecutionProvider"},
+            **MODEL_KWARGS,
+        )
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        logger.warning(
+            "ONNX backend unavailable (%s); falling back to PyTorch CPU.", exc
+        )
+        return SentenceTransformer(EMBEDDING_MODEL_NAME, **MODEL_KWARGS)
 
 
 PREP_SYSTEM_PROMPT = """You are an expert interview coach.
@@ -424,7 +458,7 @@ class PrepEngine:
             raise ValueError("No content to index.")
 
         chunks = [d["text"] for d in documents]
-        embeddings = embedder.encode(chunks, convert_to_numpy=True).tolist()
+        embeddings = embedder.encode(chunks, batch_size=8, **ENCODE_KWARGS).tolist()
         ids = [f"{uuid.uuid4().hex}" for _ in documents]
 
         collection.add(
@@ -443,7 +477,7 @@ class PrepEngine:
         collection = self._collection()
         try:
             results = collection.query(
-                query_embeddings=embedder.encode([query], convert_to_numpy=True).tolist(),
+                query_embeddings=embedder.encode([query], **ENCODE_KWARGS).tolist(),
                 n_results=n_results,
             )
         except Exception as exc:  # pragma: no cover - defensive
@@ -621,7 +655,7 @@ class PrepEngine:
         collection = self._collection()
         try:
             embedder = get_embedder()
-            embedding = embedder.encode([query], convert_to_numpy=True).tolist()
+            embedding = embedder.encode([query], **ENCODE_KWARGS).tolist()
             results = collection.query(
                 query_embeddings=embedding,
                 n_results=settings.rag_max_chunks if bounded else 1000,

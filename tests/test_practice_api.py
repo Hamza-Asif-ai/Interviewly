@@ -103,3 +103,25 @@ def test_unavailable_transcription_returns_503(client, monkeypatch) -> None:
     response = _upload(client)
     assert response.status_code == 503
     assert "Transcription unavailable" in response.json()["detail"]
+
+
+def test_hanging_transcription_times_out(client, monkeypatch) -> None:
+    import time
+
+    from app.config import settings
+
+    def hang(path, language=""):
+        time.sleep(5)
+        return "never"
+
+    monkeypatch.setattr(practice, "transcribe_audio", hang)
+    monkeypatch.setattr(settings, "pipeline_total_timeout", 0.2)
+    monkeypatch.setattr(settings, "groq_transcription_timeout", 0.2)
+
+    started = time.time()
+    response = _upload(client)
+    elapsed = time.time() - started
+
+    assert response.status_code == 504
+    assert "timed out" in response.json()["detail"].lower()
+    assert elapsed < 2.0

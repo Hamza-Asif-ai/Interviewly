@@ -91,6 +91,118 @@ def _cleanup(paths) -> None:
             logger.warning("Could not remove %s: %s", path, exc)
 
 
+async def _run_practice_pipeline(
+    *,
+    video_path: str,
+    audio_path: str,
+    filename: str,
+    extension: str,
+    question_prompt: str,
+    language: str,
+    db: Session,
+) -> dict:
+    probe = await await_with_timeout(
+        run_in_threadpool(probe_media, video_path), label="Media probe"
+    )
+    if not probe.get("valid"):
+        raise HTTPException(
+            status_code=422,
+            detail=probe.get("error") or "Invalid or corrupt video file.",
+        )
+    if not probe.get("skipped"):
+        if not probe.get("has_video"):
+            raise HTTPException(status_code=422, detail="File has no video stream.")
+        if not probe.get("has_audio"):
+            raise HTTPException(status_code=422, detail="Video has no audio track.")
+        if not _extension_matches_format(extension, str(probe.get("format_name") or "")):
+            raise HTTPException(
+                status_code=422,
+                detail="File extension does not match its contents.",
+            )
+
+    await await_with_timeout(
+        run_in_threadpool(extract_audio_from_video, video_path, audio_path),
+        label="Audio extraction",
+    )
+    duration = await await_with_timeout(_probe_duration(audio_path), label="Audio duration probe")
+
+    transcription = normalize_transcription(
+        await await_with_timeout(
+            run_in_threadpool(transcribe_audio, audio_path, language),
+            timeout=settings.groq_transcription_timeout,
+            label="Groq Whisper transcription",
+        )
+    )
+    transcript = transcription.original
+    display_text = transcription.display_text
+    if len(transcript.split()) < MIN_TRANSCRIPT_WORDS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No speech detected: the transcript had fewer than "
+                f"{MIN_TRANSCRIPT_WORDS} words."
+            ),
+        )
+
+    analysis_kwargs = {}
+    if transcription.confidence:
+        analysis_kwargs["asr_confidence"] = transcription.confidence
+    text_metrics, speech_metrics, visual_metrics = await _run_analysis(
+        display_text,
+        transcript,
+        audio_path,
+        video_path,
+        duration,
+        question_prompt,
+        **analysis_kwargs,
+    )
+    scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
+    review = await await_with_timeout(
+        analyze_report_with_llm(scorecard), label="LLM scorecard review"
+    )
+    gc.collect()
+
+    access_token = secrets.token_urlsafe(24)
+    report = AnalysisReport(
+        video_id=0,
+        transcript=transcript,
+        report_json=json.dumps({**scorecard, **review, "transcript_display": display_text}),
+        access_token=access_token,
+    )
+
+    saved_session = DBSession(title="Practice session")
+    db.add(saved_session)
+    db.flush()
+
+    video = PracticeVideo(
+        session_id=saved_session.id,
+        filename=filename,
+        stored_path=video_path,
+        audio_path=audio_path,
+        duration_seconds=duration,
+        question_prompt=question_prompt,
+        trash=False,
+    )
+    db.add(video)
+    db.flush()
+    report.video_id = video.id
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    db.refresh(video)
+
+    result = json.loads(report.report_json)
+    return {
+        "report_id": report.id,
+        "video_id": video.id,
+        "duration_seconds": video.duration_seconds,
+        "transcript": transcript,
+        "transcript_display": display_text,
+        "scorecard": result,
+        "access_token": access_token,
+    }
+
+
 @router.post("/upload")
 async def upload_practice_video(
     video_file: UploadFile = File(...),
@@ -100,9 +212,7 @@ async def upload_practice_video(
 ) -> dict:
     """Analyze a practice video and return a full diagnostic scorecard."""
     if language not in SUPPORTED_LANGUAGES:
-        raise HTTPException(
-            status_code=422, detail="language must be empty, 'en' or 'ur'."
-        )
+        raise HTTPException(status_code=422, detail="language must be empty, 'en' or 'ur'.")
     extension = os.path.splitext(video_file.filename or "")[1].lower()
     if extension not in VIDEO_EXTENSIONS:
         raise HTTPException(
@@ -116,104 +226,22 @@ async def upload_practice_video(
     )
 
     started = time.time()
-    logger.info("Starting practice video analysis pipeline...")
+    total_timeout = settings.pipeline_total_timeout
+    logger.info("Starting practice video analysis pipeline (total timeout %.1fs)...", total_timeout)
     try:
-        probe = await await_with_timeout(
-            run_in_threadpool(probe_media, video_path), label="Media probe"
-        )
-        if not probe.get("valid"):
-            raise HTTPException(
-                status_code=422,
-                detail=probe.get("error") or "Invalid or corrupt video file.",
-            )
-        if not probe.get("skipped"):
-            if not probe.get("has_video"):
-                raise HTTPException(status_code=422, detail="File has no video stream.")
-            if not probe.get("has_audio"):
-                raise HTTPException(status_code=422, detail="Video has no audio track.")
-            if not _extension_matches_format(
-                extension, str(probe.get("format_name") or "")
-            ):
-                raise HTTPException(
-                    status_code=422,
-                    detail="File extension does not match its contents.",
-                )
-
-        await await_with_timeout(
-            run_in_threadpool(extract_audio_from_video, video_path, audio_path),
-            label="Audio extraction",
-        )
-        duration = await await_with_timeout(
-            _probe_duration(audio_path), label="Audio duration probe"
-        )
-
-        transcription = normalize_transcription(
-            await await_with_timeout(
-                run_in_threadpool(transcribe_audio, audio_path, language),
-                label="Whisper transcription",
-            )
-        )
-        transcript = transcription.original
-        display_text = transcription.display_text
-        if len(transcript.split()) < MIN_TRANSCRIPT_WORDS:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "No speech detected: the transcript had fewer than "
-                    f"{MIN_TRANSCRIPT_WORDS} words."
-                ),
-            )
-
-        analysis_kwargs = {}
-        if transcription.confidence:
-            analysis_kwargs["asr_confidence"] = transcription.confidence
-        text_metrics, speech_metrics, visual_metrics = await _run_analysis(
-            display_text,
-            transcript,
-            audio_path,
-            video_path,
-            duration,
-            question_prompt,
-            **analysis_kwargs,
-        )
-        scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
-        review = await await_with_timeout(
-            analyze_report_with_llm(scorecard), label="Gemini scorecard review"
-        )
-        gc.collect()
-
-        access_token = secrets.token_urlsafe(24)
-        report = AnalysisReport(
-            video_id=0,
-            transcript=transcript,
-            report_json=json.dumps(
-                {**scorecard, **review, "transcript_display": display_text}
+        return await await_with_timeout(
+            _run_practice_pipeline(
+                video_path=video_path,
+                audio_path=audio_path,
+                filename=video_file.filename or "practice.mp4",
+                extension=extension,
+                question_prompt=question_prompt,
+                language=language,
+                db=db,
             ),
-            access_token=access_token,
+            timeout=total_timeout,
+            label="Practice pipeline",
         )
-
-        # A fresh session is always created; clients never choose whose session
-        # a report is attached to.
-        saved_session = DBSession(title="Practice session")
-        db.add(saved_session)
-        db.flush()
-
-        video = PracticeVideo(
-            session_id=saved_session.id,
-            filename=video_file.filename or "practice.mp4",
-            stored_path=video_path,
-            audio_path=audio_path,
-            duration_seconds=duration,
-            question_prompt=question_prompt,
-            trash=False,
-        )
-        db.add(video)
-        db.flush()
-        report.video_id = video.id
-        db.add(report)
-        db.commit()
-        db.refresh(report)
-        db.refresh(video)
     except HTTPException:
         _cleanup([video_path, audio_path])
         raise
@@ -229,35 +257,21 @@ async def upload_practice_video(
         _cleanup([video_path, audio_path])
         raise HTTPException(
             status_code=503,
-            detail="Transcription unavailable. Upload a video with clear audio and retry.",
+            detail="Transcription unavailable. Check GROQ_API_KEY and try again.",
         ) from exc
-    except StepTimeoutError as exc:
+    except (StepTimeoutError, asyncio.TimeoutError) as exc:
         logger.warning("Pipeline step timed out: %s", exc)
         _cleanup([video_path, audio_path])
-        raise HTTPException(status_code=504, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=504,
+            detail=f"Processing timed out after {int(total_timeout)}s. Try a shorter video or Fast Mode.",
+        ) from exc
     except Exception:
         logger.exception("Practice analysis failed.")
         _cleanup([video_path, audio_path])
-        raise HTTPException(
-            status_code=500, detail="Analysis failed. Please retry shortly."
-        )
-
-    # Privacy: local video/audio deleted immediately after processing.
-    _cleanup([video_path, audio_path])
-    logger.info(
-        "Practice video analysis pipeline finished in %.2fs", time.time() - started
-    )
-
-    result = json.loads(report.report_json)
-    return {
-        "report_id": report.id,
-        "video_id": video.id,
-        "duration_seconds": video.duration_seconds,
-        "transcript": transcript,
-        "transcript_display": display_text,
-        "scorecard": result,
-        "access_token": access_token,
-    }
+        raise HTTPException(status_code=500, detail="Analysis failed. Please retry shortly.")
+    finally:
+        logger.info("Practice video analysis pipeline finished in %.2fs", time.time() - started)
 
 
 async def _probe_duration(wav_path: str) -> float:

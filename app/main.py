@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+# Pin CPU threads before importing anything that can spawn ML thread pools
+# (Gradio, ChromaDB, torch, sentence-transformers, onnxruntime). Render runs
+# this app on 0.1 CPU / 512MB, where multi-threaded BLAS/OMP quickly OOMs.
+import os
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
 import asyncio
 import logging
-import os
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager

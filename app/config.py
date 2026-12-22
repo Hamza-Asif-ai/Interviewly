@@ -56,6 +56,18 @@ class Settings:
         self.pipeline_step_timeout: float = float(
             os.getenv("PIPELINE_STEP_TIMEOUT", "60")
         )
+        self.pipeline_total_timeout: float = float(
+            os.getenv("PIPELINE_TOTAL_TIMEOUT", "120")
+        )
+        self.groq_transcription_timeout: float = min(
+            float(os.getenv("GROQ_TRANSCRIPTION_TIMEOUT", "90")), 90.0
+        )
+        self.groq_connect_timeout: float = float(
+            os.getenv("GROQ_CONNECT_TIMEOUT", "10")
+        )
+        self.groq_max_retries: int = max(
+            0, min(int(os.getenv("GROQ_MAX_RETRIES", "0")), 1)
+        )
         self.prep_max_tokens: int = int(os.getenv("PREP_MAX_TOKENS", "8192"))
         self.prep_retries: int = int(os.getenv("PREP_RETRIES", "2"))
         self.prep_fallback_path: str = os.getenv(
@@ -65,11 +77,10 @@ class Settings:
             "PRACTICE_FALLBACK_PATH",
             str(BASE_DIR / "data" / "practice_scorecard_fallback.json"),
         )
-        # "base" balances quality and RAM on 512MB; allow "tiny"/"small" when
-        # the host has more headroom. Larger models reduce proper-noun errors.
-        whisper = os.getenv("WHISPER_MODEL", "base").strip().lower()
-        self.whisper_model: str = (
-            whisper if whisper in ("tiny", "base", "small") else "base"
+        # Groq Whisper model (cloud STT). No local Whisper model is loaded.
+        self.groq_whisper_model: str = (
+            os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip()
+            or "whisper-large-v3-turbo"
         )
         # Empty WHISPER_LANG => auto-detect the spoken language.
         self.whisper_lang: str = os.getenv("WHISPER_LANG", "").strip()
@@ -81,9 +92,6 @@ class Settings:
             "may discuss their background, skills, projects, technical concepts "
             "and career goals.",
         ).strip()
-        self.whisper_beam_size: int = max(
-            1, int(os.getenv("WHISPER_BEAM_SIZE", "5"))
-        )
         self.max_upload_mb: int = int(os.getenv("MAX_UPLOAD_MB", "50"))
         self.max_upload_bytes: int = self.max_upload_mb * 1024 * 1024
         self.max_input_chars: int = int(os.getenv("MAX_INPUT_CHARS", "20000"))

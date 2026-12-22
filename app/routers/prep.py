@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import asyncio
 import json
 import logging
 import os
@@ -84,25 +85,43 @@ async def generate_prep_guide(
 
     engine_session_id = uuid.uuid4().hex
     engine = PrepEngine(engine_session_id)
-    try:
-        if fast_mode:
-            logger.info("Fast Mode: serving clearly labelled demo prep guide.")
-            guide_data = load_fallback_guide()
-        else:
+
+    async def _run_prep() -> dict:
+        try:
+            if fast_mode:
+                logger.info("Fast Mode: serving clearly labelled demo prep guide.")
+                return load_fallback_guide()
             await run_in_threadpool(
                 engine.index_documents, cv_text, job_description, company_overview
             )
-            try:
-                guide_data = await engine.generate()
-            except Exception:
-                logger.exception("Prep generation raised; serving cached fallback guide.")
-                guide_data = load_fallback_guide()
-    finally:
-        await run_in_threadpool(engine.cleanup)
+            return await engine.generate()
+        finally:
+            await run_in_threadpool(engine.cleanup)
+
+    try:
+        guide_data = await asyncio.wait_for(_run_prep(), timeout=settings.pipeline_total_timeout)
+    except asyncio.TimeoutError as exc:
+        logger.warning("Prep API pipeline timed out after %.1fs", settings.pipeline_total_timeout)
+        raise HTTPException(
+            status_code=504,
+            detail=f"Processing timed out after {int(settings.pipeline_total_timeout)}s. Try Fast Mode or retry shortly.",
+        ) from exc
+    except PrepGuideError as exc:
+        logger.warning("Prep generation unavailable: %s", exc)
+        msg = exc.user_message or "Prep guide generation failed. Retry shortly, or enable Fast Mode for a clearly labelled demo."
+        raise HTTPException(status_code=503, detail=msg) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Prep generation failed.")
+        raise HTTPException(
+            status_code=503,
+            detail="Prep guide generation failed. Retry shortly, or enable Fast Mode for a clearly labelled demo.",
+        ) from exc
 
     if not isinstance(guide_data, dict):
-        logger.warning("Prep guide was not a dict; using cached fallback guide.")
-        guide_data = load_fallback_guide()
+        logger.warning("Prep guide was not a dict.")
+        raise HTTPException(status_code=502, detail="Prep guide generation returned invalid data.")
 
     guide_json = json.dumps(guide_data)
     access_token = secrets.token_urlsafe(24)

@@ -8,6 +8,7 @@ import html
 import json
 import logging
 import os
+import time
 import uuid
 from functools import lru_cache, wraps
 from typing import Any, Dict, List
@@ -292,8 +293,12 @@ def _generate_prep_handler(
 ):
     """Generate a prep guide and return markdown, a PDF path and the CV cache."""
     import traceback
+    from ..services.timing import StepTimeoutError, run_with_timeout
 
     cv_state = state if isinstance(state, dict) else None
+    started = time.time()
+    total_timeout = settings.pipeline_total_timeout
+    logger.info("Prep UI: starting generation (total timeout %.1fs)", total_timeout)
     try:
         if fast_mode:
             logger.info("Prep Engine: Fast Mode ON - serving cached fallback guide.")
@@ -310,119 +315,104 @@ def _generate_prep_handler(
                 }
             return _guide_to_markdown(guide), pdf_path, cv_state
 
-        if cv_file is None:
-            raise gr.Error("Please upload a CV file (PDF, DOCX or TXT).")
-        if isinstance(cv_state, dict):
-            previous = cv_state.get("cv_path")
-            if previous and os.path.abspath(previous) != os.path.abspath(cv_file):
-                _delete_temp_file(previous)
-        cached = _cv_cache_matches(state, cv_file)
-        if not cached and not os.path.exists(cv_file):
-            raise gr.Error("Please upload a CV file (PDF, DOCX or TXT).")
-        if not job_description.strip():
-            raise gr.Error("Please paste the target job description.")
+        def _pipeline():
+            nonlocal cv_state
+            if cv_file is None:
+                raise gr.Error("Please upload a CV file (PDF, DOCX or TXT).")
+            if isinstance(cv_state, dict):
+                previous = cv_state.get("cv_path")
+                if previous and os.path.abspath(previous) != os.path.abspath(cv_file):
+                    _delete_temp_file(previous)
+            cached = _cv_cache_matches(state, cv_file)
+            if not cached and not os.path.exists(cv_file):
+                raise gr.Error("Please upload a CV file (PDF, DOCX or TXT).")
+            if not job_description.strip():
+                raise gr.Error("Please paste the target job description.")
 
-        if cached:
-            logger.info("Prep Engine: reusing cached CV text for this upload.")
-            cv_text = state["cv_text"]
-            cv_state = state
-        else:
+            if cached:
+                logger.info("Prep Engine: reusing cached CV text for this upload.")
+                cv_text = state["cv_text"]
+                cv_state = state
+            else:
+                try:
+                    cv_text = extract_text_from_file(cv_file)
+                except CVParseError as exc:
+                    raise gr.Error(f"Could not parse CV: {exc}") from exc
+                except Exception as exc:
+                    logger.error("Unexpected CV parse failure: %s", traceback.format_exc())
+                    raise gr.Error(
+                        "Could not parse CV. Please check the file is a valid PDF, DOCX "
+                        "or TXT document and try again."
+                    ) from exc
+                cv_state = {
+                    "cv_path": os.path.abspath(cv_file),
+                    "identity": _cv_identity(cv_file),
+                    "cv_text": cv_text,
+                }
+
+            if len(cv_text) > settings.max_input_chars:
+                raise gr.Error(f"Extracted CV text exceeds {settings.max_input_chars} characters.")
+            if len(job_description) > settings.max_input_chars:
+                raise gr.Error(f"Job description exceeds {settings.max_input_chars} characters.")
+            if len(company_overview) > settings.max_input_chars:
+                raise gr.Error(f"Company overview exceeds {settings.max_input_chars} characters.")
+
+            engine_session_id = uuid.uuid4().hex
+            engine = PrepEngine(engine_session_id)
             try:
-                cv_text = extract_text_from_file(cv_file)
-            except CVParseError as exc:
-                raise gr.Error(f"Could not parse CV: {exc}") from exc
-            except Exception as exc:
-                logger.error("Unexpected CV parse failure: %s", traceback.format_exc())
-                raise gr.Error(
-                    "Could not parse CV. Please check the file is a valid PDF, DOCX "
-                    "or TXT document and try again."
-                ) from exc
-            cv_state = {
-                "cv_path": os.path.abspath(cv_file),
-                "identity": _cv_identity(cv_file),
-                "cv_text": cv_text,
-            }
-
-        if len(cv_text) > settings.max_input_chars:
-            raise gr.Error(
-                f"Extracted CV text exceeds {settings.max_input_chars} characters."
-            )
-        if len(job_description) > settings.max_input_chars:
-            raise gr.Error(
-                f"Job description exceeds {settings.max_input_chars} characters."
-            )
-        if len(company_overview) > settings.max_input_chars:
-            raise gr.Error(
-                f"Company overview exceeds {settings.max_input_chars} characters."
-            )
-
-        engine_session_id = uuid.uuid4().hex
-        engine = PrepEngine(engine_session_id)
-        try:
-            engine.index_documents(cv_text, job_description, company_overview)
-            try:
+                engine.index_documents(cv_text, job_description, company_overview)
                 guide = _run(engine.generate())
-            except Exception:
-                traceback.print_exc()
-                logger.warning("Prep generation raised; falling back to cached demo guide.")
-                guide = load_fallback_guide()
-        finally:
-            engine.cleanup()
+            finally:
+                engine.cleanup()
 
-        if not isinstance(guide, dict):
-            logger.warning("Prep guide was not a dict; using cached fallback guide.")
-            guide = load_fallback_guide()
-
-        try:
-            validate_guide(guide)
-        except ValueError:
-            traceback.print_exc()
-            logger.warning("Generated guide failed validation; using cached fallback guide.")
-            guide = dict(load_fallback_guide())
-            guide.setdefault("_fallback", True)
+            if not isinstance(guide, dict):
+                raise PrepGuideError("Prep guide was not a dict.")
             try:
                 validate_guide(guide)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise PrepGuideError(f"Generated guide failed validation: {exc}") from exc
 
-        logger.info(
-            "Prep guide generated and validated: %d technical, %d behavioral, "
-            "%d tips, %d skill gaps.",
-            len(guide.get("technical_questions", [])),
-            len(guide.get("behavioral_questions", [])),
-            len(guide.get("positioning_tips", [])),
-            len(guide.get("skill_gaps", [])),
-        )
+            logger.info(
+                "Prep guide generated and validated: %d technical, %d behavioral, %d tips, %d skill gaps.",
+                len(guide.get("technical_questions", [])),
+                len(guide.get("behavioral_questions", [])),
+                len(guide.get("positioning_tips", [])),
+                len(guide.get("skill_gaps", [])),
+            )
 
-        db = SessionLocal()
-        try:
-            session = DBSession(title="Prep session")
-            db.add(session)
-            db.flush()
-            db.add(
-                PrepGuide(
-                    session_id=session.id,
-                    cv_filename=os.path.basename(cv_file),
-                    job_description=job_description,
-                    company_overview=company_overview,
-                    guide_json=json.dumps(guide),
+            db = SessionLocal()
+            try:
+                session = DBSession(title="Prep session")
+                db.add(session)
+                db.flush()
+                db.add(
+                    PrepGuide(
+                        session_id=session.id,
+                        cv_filename=os.path.basename(cv_file),
+                        job_description=job_description,
+                        company_overview=company_overview,
+                        guide_json=json.dumps(guide),
+                    )
                 )
-            )
-            db.commit()
-        finally:
-            db.close()
+                db.commit()
+            finally:
+                db.close()
 
-        pdf_path = None
-        try:
-            pdf_path = build_prep_guide_pdf(
-                guide, settings.pdf_dir, demo=bool(guide.get("_fallback"))
-            )
-            logger.info("Prep guide PDF saved to: %s", pdf_path)
-        except Exception as exc:  # pragma: no cover - never fail the guide over PDF
-            logger.warning("PDF export failed; continuing without download: %s", exc)
-        return _guide_to_markdown(guide), pdf_path, cv_state
+            pdf_path = None
+            try:
+                pdf_path = build_prep_guide_pdf(guide, settings.pdf_dir, demo=bool(guide.get("_fallback")))
+                logger.info("Prep guide PDF saved to: %s", pdf_path)
+            except Exception as exc:  # pragma: no cover
+                logger.warning("PDF export failed; continuing without download: %s", exc)
+            return _guide_to_markdown(guide), pdf_path, cv_state
+
+        return run_with_timeout(_pipeline, timeout=total_timeout, label="Prep UI pipeline")
     except gr.Error:
         raise
+    except StepTimeoutError as exc:
+        logger.warning("Prep UI pipeline timed out: %s", exc)
+        msg = f"Processing timed out after {int(total_timeout)}s. Try Fast Mode or retry shortly."
+        return f"Error: {msg}", None, cv_state
     except PrepGuideError as exc:
         traceback.print_exc()
         logger.warning("Prep generation unavailable: %s", traceback.format_exc())
@@ -437,7 +427,8 @@ def _generate_prep_handler(
         traceback.print_exc()
         logger.error("Prep generation failed: %s", traceback.format_exc())
         return f"Error: {str(e)}", None, cv_state
-
+    finally:
+        logger.info("Prep UI: finished in %.2fs", time.time() - started)
 
 # --------------------------------------------------------------------------- #
 #  PRACTICE TAB
@@ -651,8 +642,12 @@ def _analyze_practice_handler(
 ) -> tuple:
     """Analyze a practice video end to end and return display outputs."""
     import traceback
+    from ..services.timing import StepTimeoutError, run_with_timeout
 
     audio_path = ""
+    started = time.time()
+    total_timeout = settings.pipeline_total_timeout
+    logger.info("Practice UI: starting analysis (total timeout %.1fs)", total_timeout)
     try:
         if fast_mode:
             logger.info("Practice Engine: Fast Mode ON - serving cached scorecard.")
@@ -664,104 +659,105 @@ def _analyze_practice_handler(
                 state,
             )
 
-        if video is None or not os.path.exists(video):
-            raise gr.Error("Please upload or record a practice video.")
+        def _pipeline():
+            nonlocal audio_path
+            if video is None or not os.path.exists(video):
+                raise gr.Error("Please upload or record a practice video.")
 
-        os.makedirs(settings.upload_dir, exist_ok=True)
+            os.makedirs(settings.upload_dir, exist_ok=True)
 
-        # Reuse expensive extraction artifacts when only the question changed.
-        reuse = _cache_matches(state, video, language)
-        if reuse:
-            logger.info("Practice Engine: reusing cached extraction artifacts.")
-            transcript = state["transcript"]
-            transcription_display = state.get("transcript_display") or transcript
-            speech_metrics = state["speech_metrics"]
-            visual_metrics = state["visual_metrics"]
-            duration = state["duration"]
-            asr_confidence = state.get("asr_confidence", 0.0)
-        else:
-            base = os.path.splitext(video)[0]
-            audio_path = base + ".wav"
+            reuse = _cache_matches(state, video, language)
+            if reuse:
+                logger.info("Practice Engine: reusing cached extraction artifacts.")
+                transcript = state["transcript"]
+                transcription_display = state.get("transcript_display") or transcript
+                speech_metrics = state["speech_metrics"]
+                visual_metrics = state["visual_metrics"]
+                duration = state["duration"]
+                asr_confidence = state.get("asr_confidence", 0.0)
+            else:
+                base = os.path.splitext(video)[0]
+                audio_path = base + ".wav"
 
-            extract_audio_from_video(video, audio_path)
-            duration = _probe_duration(audio_path)
-            language_code = {"English": "en", "Urdu": "ur"}.get(language, "")
-            transcription = normalize_transcription(
-                transcribe_audio(audio_path, language_code)
+                extract_audio_from_video(video, audio_path)
+                duration = _probe_duration(audio_path)
+                language_code = {"English": "en", "Urdu": "ur"}.get(language, "")
+                transcription = normalize_transcription(
+                    transcribe_audio(audio_path, language_code)
+                )
+                transcript = transcription.original
+                if len(transcript.split()) < MIN_TRANSCRIPT_WORDS:
+                    raise gr.Error(NO_SPEECH_MESSAGE)
+
+                transcription_display = transcription.display_text
+                word_count = len(transcript.split())
+                speech_metrics = analyze_audio(
+                    audio_path,
+                    word_count,
+                    duration_seconds=duration,
+                    asr_confidence=transcription.confidence,
+                )
+                visual_metrics = analyze_video(video)
+                asr_confidence = transcription.confidence
+
+            text_metrics = _run(
+                analyze_text(
+                    transcript, duration, question_prompt,
+                    scoring_text=transcription_display,
+                )
             )
-            transcript = transcription.original
-            if len(transcript.split()) < MIN_TRANSCRIPT_WORDS:
-                raise gr.Error(NO_SPEECH_MESSAGE)
+            scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
+            review = _run(analyze_report_with_llm(scorecard))
+            gc.collect()
 
-            transcription_display = transcription.display_text
-            word_count = len(transcript.split())
-            speech_metrics = analyze_audio(
+            _persist_practice_report(
+                video,
                 audio_path,
-                word_count,
-                duration_seconds=duration,
-                asr_confidence=transcription.confidence,
+                duration,
+                question_prompt,
+                transcript,
+                transcription_display,
+                scorecard,
+                review,
             )
-            visual_metrics = analyze_video(video)
-            asr_confidence = transcription.confidence
 
-        # Content scoring depends on the question, so always recompute it.
-        text_metrics = _run(
-            analyze_text(
-                transcript, duration, question_prompt,
-                scoring_text=transcription_display,
+            new_state = {
+                "identity": _video_identity(video),
+                "video_path": os.path.abspath(video),
+                "language": language,
+                "duration": duration,
+                "transcript": transcript,
+                "transcript_display": transcription_display,
+                "speech_metrics": speech_metrics,
+                "visual_metrics": visual_metrics,
+                "asr_confidence": asr_confidence,
+            }
+            return (
+                *_render_practice(scorecard, review, transcription_display),
+                new_state,
             )
-        )
-        scorecard = build_scorecard(text_metrics, speech_metrics, visual_metrics)
-        review = _run(analyze_report_with_llm(scorecard))
-        gc.collect()
 
-        _persist_practice_report(
-            video,
-            audio_path,
-            duration,
-            question_prompt,
-            transcript,
-            transcription_display,
-            scorecard,
-            review,
-        )
-
-        new_state = {
-            "identity": _video_identity(video),
-            "video_path": os.path.abspath(video),
-            "language": language,
-            "duration": duration,
-            "transcript": transcript,
-            "transcript_display": transcription_display,
-            "speech_metrics": speech_metrics,
-            "visual_metrics": visual_metrics,
-            "asr_confidence": asr_confidence,
-        }
-        return (
-            *_render_practice(scorecard, review, transcription_display),
-            new_state,
+        return run_with_timeout(
+            _pipeline,
+            timeout=total_timeout,
+            label="Practice UI pipeline",
         )
     except gr.Error:
         raise
     except NoSpeechError:
         raise gr.Error(NO_SPEECH_MESSAGE) from None
+    except StepTimeoutError as exc:
+        logger.warning("Practice UI pipeline timed out: %s", exc)
+        msg = f"Processing timed out after {int(total_timeout)}s. Try a shorter video or Fast Mode."
+        raise gr.Error(msg) from None
     except Exception as e:  # pragma: no cover
         traceback.print_exc()
         logger.error("Practice analysis failed: %s", traceback.format_exc())
-        error_text = f"Error: {e}"
-        return (
-            0,
-            0,
-            0,
-            0,
-            [["Error", str(e), ""]],
-            error_text,
-            error_text,
-            state,
-        )
+        msg = str(e) or "Analysis failed. Please retry shortly."
+        # Surface a clear, user-visible error instead of a stuck spinner.
+        raise gr.Error(f"Analysis failed: {msg}") from None
     finally:
-        # The staged video must survive so the user can re-score another
-        # question; only derived audio is ephemeral.
+        logger.info("Practice UI: finished in %.2fs", time.time() - started)
         _delete_temp_file(audio_path)
 
 

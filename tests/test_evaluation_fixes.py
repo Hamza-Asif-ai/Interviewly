@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from app import config
@@ -247,26 +249,29 @@ class TestNonContradictoryFeedback:
 
 
 class TestWhisperVocabularySettings:
-    def test_local_whisper_receives_domain_decoding_settings(self, monkeypatch) -> None:
+    def test_groq_transcription_receives_domain_prompt_and_language(self, monkeypatch, tmp_path) -> None:
         captured = {}
+        audio = tmp_path / "audio.wav"
+        audio.write_bytes(b"RIFF")
 
-        class FakeModel:
-            def transcribe(self, audio_path, **kwargs):
+        class FakeTranscriptions:
+            def create(self, **kwargs):
                 captured.update(kwargs)
-                return {"text": "Interview answer", "language": "en"}
+                return SimpleNamespace(text="Interview answer", language="en", segments=[])
 
-        monkeypatch.setattr(transcription, "_ensure_ffmpeg_on_path", lambda: None)
-        monkeypatch.setattr(transcription, "_load_local_model", lambda: FakeModel())
-        monkeypatch.setattr(config.settings, "whisper_beam_size", 7)
+        class FakeClient:
+            audio = SimpleNamespace(transcriptions=FakeTranscriptions())
+
+        monkeypatch.setattr(transcription, "_get_groq_client", lambda: FakeClient())
         monkeypatch.setattr(config.settings, "whisper_initial_prompt", "interview vocabulary")
-        monkeypatch.setattr(config.settings, "whisper_lang", "")
+        monkeypatch.setattr(config.settings, "whisper_lang", "en")
+        monkeypatch.setattr(config.settings, "groq_whisper_model", "whisper-large-v3-turbo")
+        monkeypatch.setattr(config.settings, "groq_transcription_timeout", 30.0)
 
-        text, language = transcription._transcribe_local("audio.wav")
+        text, language = transcription._transcribe_local(str(audio))
 
         assert text == "Interview answer"
         assert language == "en"
-        assert captured["beam_size"] == 7
-        assert captured["temperature"] == 0.0
-        assert captured["condition_on_previous_text"] is False
-        assert captured["initial_prompt"] == "interview vocabulary"
-        assert "language" not in captured
+        assert captured["prompt"] == "interview vocabulary"
+        assert captured["language"] == "en"
+        assert captured["model"] == "whisper-large-v3-turbo"
