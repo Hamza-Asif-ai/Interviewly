@@ -106,24 +106,69 @@ def _discard_staged_video(state: Any) -> None:
         _delete_temp_file(state.get("video_path"))
 
 
-def _on_video_change(new_video: str | None, state: Any) -> Dict[str, Any] | None:
-    """Invalidate the cache and remove the previous staged video on replacement."""
-    previous = state.get("video_path") if isinstance(state, dict) else None
-    new_abs = os.path.abspath(new_video) if new_video else None
-    if previous and os.path.abspath(previous) != new_abs:
-        _delete_temp_file(previous)
-    if new_video and os.path.exists(new_video):
-        return {
-            "video_path": os.path.abspath(new_video),
-            "identity": _video_identity(new_video),
-            "language": None,
-        }
+def _normalize_video_value(value: Any) -> str | None:
+    """Extract a local file path from a Gradio Video value (str/dict/None)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        # Gradio 5 may return {"video": "...", "subtitles": None} or similar.
+        for key in ("video", "path", "name"):
+            v = value.get(key)
+            if isinstance(v, str) and v:
+                return v
+        return None
+    # Fallback: some Gradio versions return FileData-like objects.
+    path = getattr(value, "path", None)
+    if isinstance(path, str) and path:
+        return path
+    name = getattr(value, "name", None)
+    if isinstance(name, str) and name:
+        return name
     return None
+
+
+def _on_video_change(new_video: Any, state: Any) -> Dict[str, Any] | None:
+    """Invalidate the cache and remove the previous staged video on replacement.
+
+    Lightweight state-only handler: MUST NOT run analysis. Always returns a
+    JSON-serializable value so Gradio never sees an empty/non-JSON response.
+    """
+    started = time.time()
+    try:
+        video_path = _normalize_video_value(new_video)
+        logger.info("Video upload change handler started (has_video=%s)", bool(video_path))
+        previous = state.get("video_path") if isinstance(state, dict) else None
+        new_abs = os.path.abspath(video_path) if video_path else None
+        if previous and os.path.abspath(previous) != new_abs:
+            _delete_temp_file(previous)
+        if video_path and os.path.exists(video_path):
+            result = {
+                "video_path": os.path.abspath(video_path),
+                "identity": _video_identity(video_path),
+                "language": None,
+            }
+            logger.info("Video upload change handler finished in %.2fs (staged)", time.time() - started)
+            return result
+        logger.info("Video upload change handler finished in %.2fs (cleared)", time.time() - started)
+        return None
+    except Exception:
+        logger.exception("Video upload change handler failed")
+        # Return a safe JSON-serializable default; never crash the Gradio event.
+        return None
 
 
 def _on_video_clear(state: Any) -> None:
     """Drop the cache and delete the staged video when the user clears it."""
-    _discard_staged_video(state)
+    started = time.time()
+    logger.info("Video clear handler started")
+    try:
+        _discard_staged_video(state)
+    except Exception:
+        logger.exception("Video clear handler failed")
+    finally:
+        logger.info("Video clear handler finished in %.2fs", time.time() - started)
     return None
 
 
@@ -157,27 +202,48 @@ def _discard_staged_cv(state: Any) -> None:
 
 
 def _on_cv_change(new_cv: str | None, state: Any) -> Dict[str, Any] | None:
-    """Invalidate the cache and remove the previous staged CV on replacement."""
-    previous = state.get("cv_path") if isinstance(state, dict) else None
-    new_abs = os.path.abspath(new_cv) if new_cv else None
-    if previous and os.path.abspath(previous) != new_abs:
-        _delete_temp_file(previous)
-        state = None
-    if new_cv and os.path.exists(new_cv):
-        identity = _cv_identity(new_cv)
-        if (
-            isinstance(state, dict)
-            and state.get("identity") == identity
-            and state.get("cv_text")
-        ):
-            return state
-        return {"cv_path": new_abs, "identity": identity}
-    return None
+    """Invalidate the cache and remove the previous staged CV on replacement.
+
+    Lightweight state-only handler: MUST NOT run analysis. Always returns a
+    JSON-serializable value so Gradio never sees an empty/non-JSON response.
+    """
+    started = time.time()
+    logger.info("CV upload change handler started (new_cv=%s)", bool(new_cv))
+    try:
+        previous = state.get("cv_path") if isinstance(state, dict) else None
+        new_abs = os.path.abspath(new_cv) if new_cv else None
+        if previous and os.path.abspath(previous) != new_abs:
+            _delete_temp_file(previous)
+            state = None
+        if new_cv and os.path.exists(new_cv):
+            identity = _cv_identity(new_cv)
+            if (
+                isinstance(state, dict)
+                and state.get("identity") == identity
+                and state.get("cv_text")
+            ):
+                logger.info("CV upload change handler finished in %.2fs (cache hit)", time.time() - started)
+                return state
+            result = {"cv_path": new_abs, "identity": identity}
+            logger.info("CV upload change handler finished in %.2fs (staged)", time.time() - started)
+            return result
+        logger.info("CV upload change handler finished in %.2fs (cleared)", time.time() - started)
+        return None
+    except Exception:
+        logger.exception("CV upload change handler failed")
+        return None
 
 
 def _on_cv_clear(state: Any) -> None:
     """Drop the cache and delete the staged CV when the user clears it."""
-    _discard_staged_cv(state)
+    started = time.time()
+    logger.info("CV clear handler started")
+    try:
+        _discard_staged_cv(state)
+    except Exception:
+        logger.exception("CV clear handler failed")
+    finally:
+        logger.info("CV clear handler finished in %.2fs", time.time() - started)
     return None
 
 
@@ -411,22 +477,25 @@ def _generate_prep_handler(
         raise
     except StepTimeoutError as exc:
         logger.warning("Prep UI pipeline timed out: %s", exc)
-        msg = f"Processing timed out after {int(total_timeout)}s. Try Fast Mode or retry shortly."
-        return f"Error: {msg}", None, cv_state
+        # Raise gr.Error so Gradio surfaces the timeout and stops the spinner.
+        raise gr.Error(
+            f"Processing timed out after {int(total_timeout)}s. "
+            "Try Fast Mode, or retry shortly."
+        ) from None
     except PrepGuideError as exc:
-        traceback.print_exc()
-        logger.warning("Prep generation unavailable: %s", traceback.format_exc())
+        logger.warning("Prep generation unavailable: %s", exc)
         user_message = getattr(exc, "user_message", None)
         if user_message:
+            # Safe, user-facing message only (no internal details).
             return f"Error: {user_message}", None, cv_state
         raise gr.Error(
             "Prep guide generation is unavailable. Retry later, or enable Fast Mode "
             "for a clearly labelled demo."
         ) from None
-    except Exception as e:  # pragma: no cover
-        traceback.print_exc()
-        logger.error("Prep generation failed: %s", traceback.format_exc())
-        return f"Error: {str(e)}", None, cv_state
+    except Exception:  # pragma: no cover
+        logger.exception("Prep generation failed")
+        # Do not expose raw exception text to the UI.
+        raise gr.Error("Prep guide generation failed. Please retry shortly.") from None
     finally:
         logger.info("Prep UI: finished in %.2fs", time.time() - started)
 
@@ -661,14 +730,16 @@ def _analyze_practice_handler(
 
         def _pipeline():
             nonlocal audio_path
-            if video is None or not os.path.exists(video):
+            video_path = _normalize_video_value(video)
+            if video_path is None or not os.path.exists(video_path):
                 raise gr.Error("Please upload or record a practice video.")
+            video_local = os.path.abspath(video_path)
 
             os.makedirs(settings.upload_dir, exist_ok=True)
 
-            reuse = _cache_matches(state, video, language)
+            reuse = _cache_matches(state, video_local, language)
             if reuse:
-                logger.info("Practice Engine: reusing cached extraction artifacts.")
+                logger.info("Practice Engine: reusing cached extraction artifacts for %s", video_local)
                 transcript = state["transcript"]
                 transcription_display = state.get("transcript_display") or transcript
                 speech_metrics = state["speech_metrics"]
@@ -676,12 +747,13 @@ def _analyze_practice_handler(
                 duration = state["duration"]
                 asr_confidence = state.get("asr_confidence", 0.0)
             else:
-                base = os.path.splitext(video)[0]
+                base = os.path.splitext(video_local)[0]
                 audio_path = base + ".wav"
-
-                extract_audio_from_video(video, audio_path)
+                logger.info("Practice Engine: extracting audio for %s", video_local)
+                extract_audio_from_video(video_local, audio_path)
                 duration = _probe_duration(audio_path)
                 language_code = {"English": "en", "Urdu": "ur"}.get(language, "")
+                logger.info("Practice Engine: starting Groq transcription (lang=%s)", language_code or "auto")
                 transcription = normalize_transcription(
                     transcribe_audio(audio_path, language_code)
                 )
@@ -697,7 +769,7 @@ def _analyze_practice_handler(
                     duration_seconds=duration,
                     asr_confidence=transcription.confidence,
                 )
-                visual_metrics = analyze_video(video)
+                visual_metrics = analyze_video(video_local)
                 asr_confidence = transcription.confidence
 
             text_metrics = _run(
@@ -711,7 +783,7 @@ def _analyze_practice_handler(
             gc.collect()
 
             _persist_practice_report(
-                video,
+                video_local,
                 audio_path,
                 duration,
                 question_prompt,
@@ -722,8 +794,8 @@ def _analyze_practice_handler(
             )
 
             new_state = {
-                "identity": _video_identity(video),
-                "video_path": os.path.abspath(video),
+                "identity": _video_identity(video_local),
+                "video_path": os.path.abspath(video_local),
                 "language": language,
                 "duration": duration,
                 "transcript": transcript,
@@ -748,11 +820,11 @@ def _analyze_practice_handler(
         raise gr.Error(NO_SPEECH_MESSAGE) from None
     except StepTimeoutError as exc:
         logger.warning("Practice UI pipeline timed out: %s", exc)
-        msg = f"Processing timed out after {int(total_timeout)}s. Try a shorter video or Fast Mode."
-        raise gr.Error(msg) from None
+        raise gr.Error(
+            f"Processing timed out after {int(total_timeout)}s. Try a shorter video or Fast Mode."
+        ) from None
     except Exception as e:  # pragma: no cover
-        traceback.print_exc()
-        logger.error("Practice analysis failed: %s", traceback.format_exc())
+        logger.exception("Practice analysis failed")
         msg = str(e) or "Analysis failed. Please retry shortly."
         # Surface a clear, user-visible error instead of a stuck spinner.
         raise gr.Error(f"Analysis failed: {msg}") from None
@@ -956,6 +1028,7 @@ def build_gradio_app() -> gr.Blocks:
                     transcript_output,
                     analysis_state,
                 ],
+                concurrency_limit=1,
             )
 
             # Keep the staged video alive after analysis so the same recording

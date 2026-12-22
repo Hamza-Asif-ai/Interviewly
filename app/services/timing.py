@@ -19,6 +19,8 @@ _EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="interviewly-step"
 )
 
+HARD_TIMEOUT_CEILING = 120.0
+
 
 class StepTimeoutError(TimeoutError):
     """A processing step exceeded its hard wall-clock budget."""
@@ -26,8 +28,13 @@ class StepTimeoutError(TimeoutError):
 
 def step_budget(limit: float | None = None) -> float:
     """Return a positive per-step budget, never above the global cap."""
-    requested = settings.pipeline_step_timeout if limit is None else limit
-    return max(0.001, min(float(requested), float(settings.pipeline_step_timeout)))
+    if limit is None:
+        requested = float(settings.pipeline_step_timeout)
+    else:
+        requested = float(limit)
+    # Never exceed the hard 120s ceiling; also respect configured total timeout.
+    ceiling = min(float(settings.pipeline_total_timeout), HARD_TIMEOUT_CEILING)
+    return max(0.001, min(requested, ceiling))
 
 
 @contextmanager
